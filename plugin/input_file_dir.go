@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"github.com/vearne/grpcreplay/buffpool"
 	"github.com/vearne/grpcreplay/protocol"
@@ -25,12 +26,15 @@ type FileDirInput struct {
 	// smallest timestamp
 	benchmarkTimestamp int64
 	reader             *ReinforcedReader
+	done               chan struct{}
+	closeOnce          sync.Once
 }
 
 func NewFileDirInput(codec string, path string, readDepth int, speed float64) *FileDirInput {
 	var in FileDirInput
 	in.codec = protocol.GetCodec(codec)
 	in.msgChan = make(chan *protocol.Message, 100)
+	in.done = make(chan struct{})
 	in.timer = gtimer.NewSuperTimer(3)
 	in.path = path
 	in.readDepth = readDepth
@@ -83,7 +87,11 @@ func (in *FileDirInput) addTaskToTimer(msg *protocol.Message) {
 		msg,
 		func(t time.Time, param interface{}) {
 			message := param.(*protocol.Message)
-			in.msgChan <- message
+			select {
+			case in.msgChan <- message:
+			case <-in.done:
+				return
+			}
 			// Keep the total number of messages in the priority queue constant
 			newMessage, err := in.reader.ReadMessage()
 			if err != nil {
@@ -102,16 +110,23 @@ func (in *FileDirInput) addTaskToTimer(msg *protocol.Message) {
 }
 
 func (in *FileDirInput) Read() (msg *protocol.Message, err error) {
-	msg, ok := <-in.msgChan
-	if !ok {
+	select {
+	case msg = <-in.msgChan:
+		return msg, nil
+	case <-in.done:
 		return nil, io.EOF
 	}
-	return msg, nil
 }
 
-func (in *FileDirInput) Close() error {
-	close(in.msgChan)
-	return in.reader.Close()
+// Close 停止重放，尚未到发送时间的消息会被丢弃
+func (in *FileDirInput) Close() (err error) {
+	in.closeOnce.Do(func() {
+		// 定时器的回调可能正在写 msgChan，因此不能关闭 msgChan
+		close(in.done)
+		in.timer.Stop()
+		err = in.reader.Close()
+	})
+	return err
 }
 
 type ReinforcedReader struct {
@@ -169,24 +184,35 @@ func createReader(path string) (file *os.File, reader *bufio.Reader, err error) 
 }
 
 func (r *ReinforcedReader) Close() error {
+	r.Lock()
+	defer r.Unlock()
+
+	if r.EOF {
+		return nil
+	}
+	r.EOF = true
 	return r.file.Close()
 }
 
+// NextFile 切换到下一个可以打开的文件，没有更多文件时返回 io.EOF
 func (r *ReinforcedReader) NextFile() error {
-	if r.index+1 < len(r.filepaths) {
-		var err error
-		// close old file
-		err = r.file.Close()
-		if err != nil {
-			return err
-		}
-		// normal circumstances, try next file
+	// close old file
+	if err := r.file.Close(); err != nil {
+		slog.Warn("close file [%v]:%v", r.filepaths[r.index], err)
+	}
+	for r.index+1 < len(r.filepaths) {
 		r.index++
-		slog.Info("switch to file:%v", r.filepaths[r.index])
-		r.file, r.reader, err = createReader(r.filepaths[r.index])
+		path := r.filepaths[r.index]
+		file, reader, err := createReader(path)
 		if err != nil {
-			return err
+			slog.Error("skip file [%v]:%v", path, err)
+			if file != nil {
+				file.Close()
+			}
+			continue
 		}
+		slog.Info("switch to file:%v", path)
+		r.file, r.reader = file, reader
 		return nil
 	}
 	r.EOF = true
@@ -194,60 +220,58 @@ func (r *ReinforcedReader) NextFile() error {
 	return io.EOF
 }
 
+// ReadMessage 读取下一条消息，无法解析的消息会被跳过。全部读完后返回 io.EOF
 func (r *ReinforcedReader) ReadMessage() (*protocol.Message, error) {
 	r.Lock()
 	defer r.Unlock()
 
-	if r.EOF {
-		return nil, io.EOF
-	}
-
-	slog.Debug("[start]ReinforcedReader.ReadMessage()")
-	var line []byte
-	var err error
-
 	bf := buffpool.GetBuff()
 	defer buffpool.PutBuff(bf)
 
-	first := true
-	for first || len(line) > 1 {
-		// line contains delimiter
-		line, err = r.reader.ReadBytes('\n')
-		if err != nil {
-			if err == io.EOF {
-				// switch to next file
-				err = r.NextFile()
-				if err == nil {
-					// 完成了切换
-					first = true
-					continue
-				} else {
-					slog.Debug("[end]ReinforcedReader.ReadMessage()")
-					return nil, err
-				}
+	for !r.EOF {
+		bf.Reset()
+		err := r.readBlock(bf)
+		if bf.Len() > 0 {
+			var msg protocol.Message
+			decodeErr := r.codec.Unmarshal(bytes.TrimRight(bf.Bytes(), "\n"), &msg)
+			if decodeErr == nil {
+				return &msg, nil
 			}
+			slog.Error("skip invalid message, file:%v, error:%v", r.filepaths[r.index], decodeErr)
 		}
+		if err == nil {
+			continue
+		}
+		if err != io.EOF {
+			slog.Error("read file [%v]:%v", r.filepaths[r.index], err)
+		}
+		if err = r.NextFile(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, io.EOF
+}
 
-		first = false
-		if len(line) > 1 {
+// readBlock 读取以空行结尾的一段内容，忽略开头的空行。
+// 文件末尾的内容可以没有空行，此时下一次调用会返回 io.EOF
+func (r *ReinforcedReader) readBlock(bf *bytes.Buffer) error {
+	for {
+		// line contains delimiter
+		line, err := r.reader.ReadBytes('\n')
+		isBlank := len(bytes.TrimRight(line, "\r\n")) <= 0
+		if !isBlank {
 			bf.Write(line)
 		}
+		if err != nil {
+			if err == io.EOF && bf.Len() > 0 {
+				return nil
+			}
+			return err
+		}
+		if isBlank && bf.Len() > 0 {
+			return nil
+		}
 	}
-
-	data := bf.Bytes()
-	slog.Debug("error:%v, file:%v, filepaths:%v, len(data):%v, content:%v",
-		err, r.filepaths[r.index], r.filepaths, len(data), string(data))
-	data = data[0 : len(data)-1]
-
-	var msg protocol.Message
-
-	err = r.codec.Unmarshal(data, &msg)
-	if err != nil {
-		return nil, err
-	}
-
-	slog.Debug("[end]ReinforcedReader.ReadMessage()")
-	return &msg, nil
 }
 
 /*
@@ -277,5 +301,25 @@ func getFilesAndDirs(dirPth string) (files []string, err error) {
 			files = append(files, dirPth+PthSep+fi.Name())
 		}
 	}
-	return files, nil
+	return removeIncompleteGzip(files), nil
+}
+
+// removeIncompleteGzip 原文件在压缩完成后才会被删除。
+// 如果两者同时存在，说明压缩没有完成，只保留原文件，避免重复读取。
+func removeIncompleteGzip(files []string) []string {
+	exist := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		exist[file] = struct{}{}
+	}
+	result := make([]string, 0, len(files))
+	for _, file := range files {
+		if origin, isGzip := strings.CutSuffix(file, ".gz"); isGzip {
+			if _, ok := exist[origin]; ok {
+				slog.Warn("skip incomplete file:%v", file)
+				continue
+			}
+		}
+		result = append(result, file)
+	}
+	return result
 }

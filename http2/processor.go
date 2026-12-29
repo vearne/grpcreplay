@@ -4,7 +4,7 @@ import (
 	fsm "github.com/smallnest/gofsm"
 	"github.com/vearne/grpcreplay/protocol"
 	slog "github.com/vearne/simplelog"
-	"math"
+	"sync"
 )
 
 type Processor struct {
@@ -15,6 +15,8 @@ type Processor struct {
 	Finder          PBFinder
 	RecordResponse  bool
 	TCPStateMachine *fsm.StateMachine
+	// 所有连接的解析 goroutine
+	wg sync.WaitGroup
 }
 
 // NewProcessor creates and initializes a new Processor for handling HTTP/2 packet processing and TCP connection state management.
@@ -31,101 +33,116 @@ func NewProcessor(input chan *NetPkg, recordResponse bool, finder PBFinder) *Pro
 	return &p
 }
 
+// ProcessTCPPkg 持续处理 InputChan 中的数据包，直到 InputChan 被关闭。
+// ConnStates 和 ConnRepository 只在该 goroutine 中访问。
+// 退出前会等待所有连接的解析 goroutine 结束，然后关闭 OutputChan。
 func (p *Processor) ProcessTCPPkg() {
 	// need to handle both inbound and outbound traffic
 	for pkg := range p.InputChan {
-		payload := pkg.TCP.Payload
-		dc := pkg.DirectConn()
-		slog.Debug("Connection:%v, seq:%v, length:%v", dc.String(), pkg.TCP.Seq, len(payload))
-
-		if pkg.Direction == DirOutcoming {
-			dc = dc.Reverse()
-		}
-		ts, exist := p.ConnStates[dc]
-		if !exist {
-			p.ConnStates[dc] = NewTCPConnection(dc)
-			ts = p.ConnStates[dc]
-		}
-		// try to handling connection status
-		err := p.handleConnectionState(ts, pkg)
-		if err != nil {
-			slog.Warn("TCPStateMachine.Trigger, %v", err)
-		}
-
-		// data
-		if ts.State == StateEstablished && len(payload) > 0 {
-			if pkg.Direction == DirIncoming {
-				p.ProcessIncomingTCPPkg(pkg)
-			} else if p.RecordResponse && pkg.Direction == DirOutcoming {
-				p.ProcessOutComingTCPPkg(pkg)
-			}
-		}
+		p.processPkg(pkg)
 	}
+
+	for _, hc := range p.ConnRepository {
+		hc.Close()
+	}
+	p.wg.Wait()
+	close(p.OutputChan)
 }
 
-func (p *Processor) ProcessIncomingTCPPkg(pkg *NetPkg) {
+func (p *Processor) processPkg(pkg *NetPkg) {
 	dc := pkg.DirectConn()
-	payload := pkg.TCP.Payload
-
-	if _, ok := p.ConnRepository[dc]; !ok {
-		return
-	}
-
-	hc := p.ConnRepository[dc]
-	payloadSize := uint32(len(payload))
-
-	// connection preface
-	if IsConnPreface(payload) {
-		hc.Input.TCPBuffer.SetExpectedSeq((pkg.TCP.Seq + payloadSize) % math.MaxUint32)
-		return
-	}
-
-	slog.Debug("[AddTCP]Connection:%v, seq:%v, length:%v", dc.String(), pkg.TCP.Seq, len(payload))
-	hc.Input.TCPBuffer.AddTCP(pkg.TCP)
-}
-
-func (p *Processor) ProcessOutComingTCPPkg(pkg *NetPkg) {
-	dc := pkg.DirectConn()
-	payload := pkg.TCP.Payload
-	slog.Debug("Connection:%v, seq:%v, length:%v", dc.String(), pkg.TCP.Seq, len(payload))
-
-	rDirect := dc.Reverse()
-	if _, ok := p.ConnRepository[rDirect]; !ok {
-		return
-	}
-
-	hc := p.ConnRepository[rDirect]
-	slog.Debug("[AddTCP]Connection:%v, seq:%v, length:%v", dc.String(), pkg.TCP.Seq, len(payload))
-	hc.Output.TCPBuffer.AddTCP(pkg.TCP)
-}
-
-func (p *Processor) handleConnectionState(ts *TCPConnectionState, pkg *NetPkg) error {
-	dc := pkg.DirectConn()
+	slog.Debug("Connection:%v, seq:%v, length:%v", dc.String(), pkg.TCP.Seq, len(pkg.TCP.Payload))
 	if pkg.Direction == DirOutcoming {
 		dc = dc.Reverse()
 	}
-	slog.Debug("handleConnectionState, [%v], seq:%v, SYN:%v,FIN:%v,ACK:%v",
-		dc.String(), pkg.TCP.Seq, pkg.TCP.SYN, pkg.TCP.FIN, pkg.TCP.ACK)
 
-	if len(pkg.TCP.Payload) > 0 {
+	ts, exist := p.ConnStates[dc]
+	if pkg.Direction == DirIncoming && pkg.TCP.SYN && !pkg.TCP.ACK {
+		if exist && ts.clientSeq != pkg.TCP.Seq+1 {
+			// 没有看到旧连接的关闭过程，client 就用相同的端口建立了新连接
+			slog.Info("connection is reused, DirectConn:%v, state:%v", dc.String(), ts.State)
+			p.closeConn(dc)
+			exist = false
+		}
+		if !exist {
+			ts = NewTCPConnection(dc)
+			p.ConnStates[dc] = ts
+			exist = true
+		}
+	}
+	if !exist {
+		// 没有看到握手过程的连接，无法解析
+		return
+	}
+
+	// FIN 可能携带数据，需要先处理数据
+	if pkg.TCP.FIN {
+		p.processPayload(dc, pkg)
+	}
+	// try to handling connection status
+	if err := p.handleConnectionState(ts, pkg); err != nil {
+		slog.Warn("TCPStateMachine.Trigger, %v", err)
+	}
+	if !pkg.TCP.FIN {
+		p.processPayload(dc, pkg)
+	}
+}
+
+func (p *Processor) processPayload(dc DirectConn, pkg *NetPkg) {
+	hc, ok := p.ConnRepository[dc]
+	if !ok || len(pkg.TCP.Payload) <= 0 {
+		return
+	}
+
+	if pkg.Direction == DirIncoming {
+		hc.Input.TCPBuffer.AddTCP(pkg.TCP)
+	} else if p.RecordResponse {
+		hc.Output.TCPBuffer.AddTCP(pkg.TCP)
+	}
+}
+
+// closeConn 清理连接的所有状态，并通知其解析 goroutine 退出
+func (p *Processor) closeConn(dc DirectConn) {
+	if hc, ok := p.ConnRepository[dc]; ok {
+		hc.Close()
+		delete(p.ConnRepository, dc)
+	}
+	delete(p.ConnStates, dc)
+}
+
+func (p *Processor) handleConnectionState(ts *TCPConnectionState, pkg *NetPkg) error {
+	slog.Debug("handleConnectionState, [%v], seq:%v, SYN:%v,FIN:%v,ACK:%v,RST:%v",
+		ts.dc.String(), pkg.TCP.Seq, pkg.TCP.SYN, pkg.TCP.FIN, pkg.TCP.ACK, pkg.TCP.RST)
+
+	event := getTCPEvent(pkg)
+	if len(event) <= 0 {
 		return nil
 	}
-	if pkg.Direction == DirIncoming && pkg.TCP.SYN {
-		return p.TCPStateMachine.Trigger(ts.State, EventReceiveSYN, ts, pkg, p)
-	} else if pkg.Direction == DirOutcoming && pkg.TCP.SYN && pkg.TCP.ACK {
-		return p.TCPStateMachine.Trigger(ts.State, EventSendSYNACK, ts, pkg, p)
-	} else if pkg.Direction == DirIncoming && pkg.TCP.FIN {
-		return p.TCPStateMachine.Trigger(ts.State, EventReceiveFIN, ts, pkg, p)
-	} else if pkg.Direction == DirOutcoming && pkg.TCP.FIN {
-		return p.TCPStateMachine.Trigger(ts.State, EventSendFIN, ts, pkg, p)
-	} else if pkg.Direction == DirIncoming && pkg.TCP.RST {
-		return p.TCPStateMachine.Trigger(ts.State, EventReceiveRST, ts, pkg, p)
-	} else if pkg.Direction == DirOutcoming && pkg.TCP.ACK {
-		return p.TCPStateMachine.Trigger(ts.State, EventSendACK, ts, pkg, p)
-	} else if pkg.Direction == DirIncoming && pkg.TCP.ACK {
-		return p.TCPStateMachine.Trigger(ts.State, EventReceiveACK, ts, pkg, p)
+	return p.TCPStateMachine.Trigger(ts.State, event, ts, pkg, p)
+}
+
+func getTCPEvent(pkg *NetPkg) string {
+	incoming := pkg.Direction == DirIncoming
+	tcp := pkg.TCP
+	switch {
+	case tcp.RST && incoming:
+		return EventReceiveRST
+	case tcp.RST:
+		return EventSendRST
+	case tcp.SYN && incoming:
+		return EventReceiveSYN
+	case tcp.SYN && tcp.ACK:
+		return EventSendSYNACK
+	case tcp.FIN && incoming:
+		return EventReceiveFIN
+	case tcp.FIN:
+		return EventSendFIN
+	case tcp.ACK && incoming:
+		return EventReceiveACK
+	case tcp.ACK:
+		return EventSendACK
 	}
-	return nil
+	return ""
 }
 
 // IsConnPreface checks whether the given payload starts with a valid HTTP/2 connection preface.

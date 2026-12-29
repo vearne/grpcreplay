@@ -5,6 +5,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	slog "github.com/vearne/simplelog"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -259,4 +260,67 @@ func TestValidPackage(t *testing.T) {
 		actual := validPackage(testCase.expectedSeq, testCase.maxWindowSize, testCase.pkgSeq)
 		assert.Equal(t, testCase.expected, actual, "Not consistent with expectations")
 	}
+}
+
+func newSegment(seq uint32, data string) *layers.TCP {
+	var pkg layers.TCP
+	pkg.Seq = seq
+	pkg.Payload = []byte(data)
+	return &pkg
+}
+
+// 读取已经重组好的全部数据
+func drain(t *testing.T, buffer *TCPBuffer) string {
+	buffer.Close()
+	data, err := io.ReadAll(buffer)
+	assert.Nil(t, err)
+	return string(data)
+}
+
+func TestSocketBufferSeqReachesMax(t *testing.T) {
+	// 下一个序号恰好是 2^32-1
+	buffer := NewTCPBuffer()
+	buffer.SetExpectedSeq(4294967285)
+	buffer.AddTCP(newSegment(4294967285, "aaaaaaaaaa"))
+	buffer.AddTCP(newSegment(4294967295, "bbbbbbbbbb"))
+	buffer.AddTCP(newSegment(9, "cccccccccc"))
+	assert.Equal(t, "aaaaaaaaaabbbbbbbbbbcccccccccc", drain(t, buffer))
+}
+
+func TestSocketBufferOverlap(t *testing.T) {
+	buffer := NewTCPBuffer()
+	buffer.SetExpectedSeq(1000)
+	buffer.AddTCP(newSegment(1000, "aaaaa"))
+	buffer.AddTCP(newSegment(1010, "ccccc"))
+	buffer.AddTCP(newSegment(1008, "bbcc"))
+	// 重传时合并了新的数据
+	buffer.AddTCP(newSegment(1000, "aaaaabbbbb"))
+	buffer.AddTCP(newSegment(1000, "aaaaa"))
+	assert.Equal(t, "aaaaabbbbbccccc", drain(t, buffer))
+}
+
+func TestSocketBufferLargeWindow(t *testing.T) {
+	const size, count = 1460, 90
+	segment := strings.Repeat("x", size)
+	buffer := NewTCPBuffer()
+	buffer.SetExpectedSeq(1000)
+	for i := 1; i < count; i++ {
+		buffer.AddTCP(newSegment(uint32(1000+i*size), segment))
+	}
+	buffer.AddTCP(newSegment(1000, segment))
+	assert.Equal(t, size*count, len(drain(t, buffer)))
+}
+
+func TestSocketBufferLostPackage(t *testing.T) {
+	// 空洞一直没有被填补，应放弃该连接，而不是无限缓存
+	const size = 1 << 20
+	segment := strings.Repeat("x", size)
+	buffer := NewTCPBuffer()
+	buffer.SetExpectedSeq(0)
+	for i := 1; i <= MaxPendingSize/size+1; i++ {
+		buffer.AddTCP(newSegment(uint32(i*size), segment))
+	}
+	n, err := buffer.Read(make([]byte, 10))
+	assert.Equal(t, 0, n)
+	assert.Equal(t, io.EOF, err)
 }

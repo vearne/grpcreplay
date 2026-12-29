@@ -1,8 +1,8 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
@@ -11,10 +11,12 @@ import (
 	"github.com/vearne/grpcreplay/protocol"
 	"github.com/vearne/grpcreplay/util"
 	slog "github.com/vearne/simplelog"
+	"io"
 	"math/rand"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,12 +27,18 @@ const (
 	RSTNum                    = 3
 )
 
+var errListenerClosed = errors.New("listener has been closed")
+
 type DeviceListener struct {
 	device string
 	port   int
 	//outputChan chan gopacket.Packet
 	rawInput *RAWInput
-	handle   *pcap.Handle
+
+	// 保护 handle，避免关闭之后继续发包
+	mu     sync.Mutex
+	closed bool
+	handle *pcap.Handle
 }
 
 func NewDeviceListener(device string, port int, rawInput *RAWInput) *DeviceListener {
@@ -45,19 +53,43 @@ func (l *DeviceListener) String() string {
 	return fmt.Sprintf("device:%v, port:%v", l.device, l.port)
 }
 
-func (l *DeviceListener) listen() error {
-	var err error
-	l.handle, err = pcap.OpenLive(l.device, snapshotLen, promiscuous, timeout)
+// open 打开网卡并设置过滤条件
+func (l *DeviceListener) open() error {
+	handle, err := pcap.OpenLive(l.device, snapshotLen, promiscuous, timeout)
 	if err != nil {
 		return err
 	}
 
 	var filter = fmt.Sprintf("tcp and port %v", l.port)
 	slog.Info("listener:%v, filter:%v", l, filter)
-	err = l.handle.SetBPFFilter(filter)
+	err = handle.SetBPFFilter(filter)
 	if err != nil {
+		handle.Close()
 		return err
 	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		handle.Close()
+		return errListenerClosed
+	}
+	l.handle = handle
+	return nil
+}
+
+func (l *DeviceListener) sendRST(pkg *http2.NetPkg, seq uint32) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return errListenerClosed
+	}
+	return SendRST(pkg.Ethernet.DstMAC, pkg.Ethernet.SrcMAC, pkg.IPv4.DstIP, pkg.IPv4.SrcIP,
+		pkg.TCP.DstPort, pkg.TCP.SrcPort, seq, l.handle)
+}
+
+// listen 持续处理抓到的数据包，直到 handle 被关闭
+func (l *DeviceListener) listen() {
 	packetSource := gopacket.NewPacketSource(l.handle, l.handle.LinkType())
 	for packet := range packetSource.Packets() {
 		netPkg, err := http2.ProcessPacket(packet, l.rawInput.ipSet, l.port)
@@ -79,22 +111,13 @@ func (l *DeviceListener) listen() error {
 					baseSeq := netPkg.TCP.Ack
 					for i := 0; i < RSTNum; i++ {
 						seq := baseSeq + window*uint32(i)
-						slog.Debug("send RST", "connection", &conn, "seq", seq)
-						if err := SendRST(
-							netPkg.Ethernet.DstMAC,
-							netPkg.Ethernet.SrcMAC,
-							netPkg.IPv4.DstIP,
-							netPkg.IPv4.SrcIP,
-							netPkg.TCP.DstPort,
-							netPkg.TCP.SrcPort,
-							seq,
-							l.handle,
-						); err != nil {
-							slog.Error("SendRST failed", "connection", &conn, "error", err)
+						slog.Debug("send RST, connection:%v, seq:%v", &conn, seq)
+						if err := l.sendRST(netPkg, seq); err != nil {
+							slog.Error("SendRST failed, connection:%v, error:%v", &conn, err)
 						}
 					}
 				case netPkg.TCP.SYN:
-					slog.Debug("got SYN", "connection", &conn)
+					slog.Debug("got SYN, connection:%v", &conn)
 					l.rawInput.connSet.Remove(conn)
 				}
 			} else {
@@ -103,13 +126,19 @@ func (l *DeviceListener) listen() error {
 		case http2.DirOutcoming:
 			l.rawInput.outputChan <- netPkg
 		}
-
 	}
-	return nil
 }
 
 func (l *DeviceListener) Close() {
-	l.handle.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
+	l.closed = true
+	if l.handle != nil {
+		l.handle.Close()
+	}
 }
 
 // RAWInput used for intercepting traffic for given address
@@ -121,6 +150,11 @@ type RAWInput struct {
 	listenerList   []*DeviceListener
 	Processor      *http2.Processor
 	recordResponse bool
+
+	done      chan struct{}
+	closeOnce sync.Once
+	// Listen 以及所有 listener 的 goroutine
+	wg sync.WaitGroup
 }
 
 // NewRAWInput constructor for RAWInput. Accepts raw input config as arguments.
@@ -134,6 +168,7 @@ func NewRAWInput(address string, recordResponse bool, finder http2.PBFinder) (*R
 
 	var i RAWInput
 	i.recordResponse = recordResponse
+	i.done = make(chan struct{})
 	i.connSet = http2.NewConnSet()
 	i.port, err = strconv.Atoi(port)
 	if err != nil {
@@ -189,7 +224,11 @@ func NewRAWInput(address string, recordResponse bool, finder http2.PBFinder) (*R
 		i.listenerList = append(i.listenerList, NewDeviceListener(deviceList[j], i.port, &i))
 	}
 
-	go i.Listen()
+	i.wg.Add(1)
+	go func() {
+		defer i.wg.Done()
+		i.Listen()
+	}()
 	go i.Processor.ProcessTCPPkg()
 	return &i, nil
 }
@@ -205,23 +244,42 @@ func (i *RAWInput) Listen() {
 	// start the listener on each network card
 	slog.Debug("len(i.listenerList):%v", len(i.listenerList))
 
+	opened := 0
 	for _, listener := range i.listenerList {
-		go listenerRun(listener)
+		// 部分虚拟网卡可能无法打开，不影响其它网卡
+		if err = listener.open(); err != nil {
+			slog.Error("open device, %v, error:%v", listener, err)
+			continue
+		}
+		opened++
+		i.wg.Add(1)
+		go func(listener *DeviceListener) {
+			defer i.wg.Done()
+			listener.listen()
+		}(listener)
+	}
+	if opened <= 0 && !i.isClosed() {
+		slog.Fatal("no device can be captured, address port:%v, are you root?", i.port)
 	}
 
 	// Until all old connections are exited
 	for i.connSet.Size() > 0 {
-		time.Sleep(3 * time.Second)
+		select {
+		case <-i.done:
+			return
+		case <-time.After(3 * time.Second):
+		}
 		cons, err := listAllConns(i.port)
 		if err != nil {
-			slog.Fatal("listAllConns:%v", err)
+			slog.Error("listAllConns:%v", err)
+			continue
 		}
 
 		// A∩B
 		newSet := http2.NewConnSet()
 		newSet.AddAll(cons)
 
-		i.connSet = i.connSet.Intersection(newSet)
+		i.connSet.RetainAll(newSet)
 		for _, conn := range i.connSet.ToArray() {
 			// trigger challenge ack
 			// remote -> local
@@ -249,12 +307,33 @@ func (i *RAWInput) Read() (*protocol.Message, error) {
 	return msg, nil
 }
 
-// Close closes the input raw listener
-func (i *RAWInput) Close() error {
-	for _, listener := range i.listenerList {
-		listener.Close()
+func (i *RAWInput) isClosed() bool {
+	select {
+	case <-i.done:
+		return true
+	default:
+		return false
 	}
-	close(i.Processor.OutputChan)
+}
+
+// Close 停止抓包。已经抓到的数据仍会被处理，之后 Read 返回 io.EOF
+func (i *RAWInput) Close() error {
+	i.closeOnce.Do(func() {
+		close(i.done)
+		// 关闭 handle 需要等待一次读超时，因此并行执行
+		var closing sync.WaitGroup
+		for _, listener := range i.listenerList {
+			closing.Add(1)
+			go func(listener *DeviceListener) {
+				defer closing.Done()
+				listener.Close()
+			}(listener)
+		}
+		closing.Wait()
+		i.wg.Wait()
+		// 不会再有新的数据包，Processor 处理完剩余的数据后会关闭 OutputChan
+		close(i.outputChan)
+	})
 	return nil
 }
 
@@ -277,11 +356,4 @@ func listAllConns(port int) ([]http2.DirectConn, error) {
 
 func IPtoByte(ipStr string) []byte {
 	return net.ParseIP(ipStr).To4()
-}
-
-func listenerRun(listener *DeviceListener) {
-	listenErr := listener.listen()
-	if listenErr != nil {
-		slog.Fatal("listener.listen:%v", listenErr)
-	}
 }

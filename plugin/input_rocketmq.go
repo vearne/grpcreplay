@@ -3,17 +3,20 @@ package plugin
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"github.com/apache/rocketmq-client-go/v2"
 	"github.com/apache/rocketmq-client-go/v2/consumer"
 	"github.com/apache/rocketmq-client-go/v2/primitive"
 	"github.com/vearne/grpcreplay/protocol"
+	"io"
+	"sync"
 )
 
 type RocketMQInput struct {
 	pushConsumer rocketmq.PushConsumer
 	topic        string
 	msgChan      chan *primitive.MessageExt
+	done         chan struct{}
+	closeOnce    sync.Once
 }
 
 func NewRocketMQInput(nameServers []string, topic, groupName string, accessKey, secretKey string) (*RocketMQInput, error) {
@@ -22,6 +25,7 @@ func NewRocketMQInput(nameServers []string, topic, groupName string, accessKey, 
 
 	in.topic = topic
 	in.msgChan = make(chan *primitive.MessageExt, 1)
+	in.done = make(chan struct{})
 	if len(accessKey) > 0 {
 		in.pushConsumer, err = rocketmq.NewPushConsumer(
 			consumer.WithConsumeFromWhere(consumer.ConsumeFromFirstOffset),
@@ -47,7 +51,12 @@ func NewRocketMQInput(nameServers []string, topic, groupName string, accessKey, 
 	err = in.pushConsumer.Subscribe(topic, selector, func(ctx context.Context,
 		msgs ...*primitive.MessageExt) (consumer.ConsumeResult, error) {
 		for i := range msgs {
-			in.msgChan <- msgs[i]
+			select {
+			case in.msgChan <- msgs[i]:
+			case <-in.done:
+				// 正在退出，未处理的消息留给下一次消费
+				return consumer.ConsumeRetryLater, nil
+			}
 		}
 		return consumer.ConsumeSuccess, nil
 	})
@@ -60,9 +69,16 @@ func NewRocketMQInput(nameServers []string, topic, groupName string, accessKey, 
 }
 
 func (in *RocketMQInput) Read() (*protocol.Message, error) {
-	msgExt, ok := <-in.msgChan
-	if !ok {
-		return nil, io.EOF
+	var msgExt *primitive.MessageExt
+	select {
+	case msgExt = <-in.msgChan:
+	case <-in.done:
+		// 已经确认消费的消息仍然需要处理
+		select {
+		case msgExt = <-in.msgChan:
+		default:
+			return nil, io.EOF
+		}
 	}
 	var pm protocol.Message
 	err := json.Unmarshal(msgExt.Body, &pm)
@@ -72,8 +88,11 @@ func (in *RocketMQInput) Read() (*protocol.Message, error) {
 	return &pm, nil
 }
 
-func (in *RocketMQInput) Close() error {
-	err := in.pushConsumer.Shutdown()
-	close(in.msgChan)
+func (in *RocketMQInput) Close() (err error) {
+	in.closeOnce.Do(func() {
+		// 消费回调可能正在写 msgChan，因此不能关闭 msgChan
+		close(in.done)
+		err = in.pushConsumer.Shutdown()
+	})
 	return err
 }

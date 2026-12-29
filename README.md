@@ -108,6 +108,10 @@ Hint: You can use `input-file-replay-speed` to speed up the replay
 ```
 --input-file-replay-speed=10
 ```
+Hint: Each replayed call has a timeout (default 30s), use `output-grpc-timeout` to change it
+```
+--output-grpc-timeout=5s
+```
 
 Capture gRPC requests on "127.0.0.1:35001", 
 keep only requests whose method suffix is Time, and print them in the console

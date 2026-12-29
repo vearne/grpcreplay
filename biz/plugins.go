@@ -96,7 +96,7 @@ func NewPlugins(settings *config.AppSettings) *InOutPlugins {
 		if finder == nil {
 			finder = http2.NewReflectionPBFinder(addr)
 		}
-		p := plugin.NewGRPCOutput(addr, settings.OutputGRPCWorkerNumber, finder)
+		p := plugin.NewGRPCOutput(addr, settings.OutputGRPCWorkerNumber, settings.OutputGRPCTimeout, finder)
 		plugins.Outputs = append(plugins.Outputs, p)
 		plugins.All = append(plugins.All, p)
 	}

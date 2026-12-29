@@ -82,6 +82,8 @@ type AppSettings struct {
 	OutputGRPC   []string `json:"output-grpc"`
 	// multiple workers call services concurrently
 	OutputGRPCWorkerNumber int `json:"output-grpc-worker-number"`
+	// timeout of a single call
+	OutputGRPCTimeout time.Duration `json:"output-grpc-timeout"`
 
 	// --- outputfile ---
 	OutputFileDir []string `json:"output-file-directory"`

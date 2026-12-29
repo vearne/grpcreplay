@@ -80,22 +80,22 @@ type Limiter interface {
 **TCPBuffer (TCP缓冲区)**
 ```go
 type TCPBuffer struct {
+    List        *skiplist.SkipList // 乱序到达的段
     expectedSeq uint32
-    List        *skiplist.SkipList
-    size        atomic.Int64
+    dataChannel chan []byte
     // ...
 }
 ```
 - 处理 TCP 数据包的乱序和重复
-- 使用滑动窗口算法管理数据包
-- 支持并发安全的数据读取
+- 缓存乱序数据，等待空洞被填补；缓存过多说明抓包丢包，放弃该连接
+- 写入和读取在不同的 goroutine 中，通过 channel 传递数据
 
 **Http2Conn (HTTP/2连接)**
 ```go
 type Http2Conn struct {
-    Input       *ConnItem
-    Output      *ConnItem
-    DirectConn  *DirectConn
+    DirectConn  DirectConn
+    Input       *MessageParser
+    Output      *MessageParser
     Processor   *Processor
     // ...
 }
@@ -253,25 +253,28 @@ RocketMQ消费 → 消息解析 → 过滤器 → 限流器 → 输出插件
 3. 强制客户端重新建立连接
 4. 从新连接开始捕获和解析
 
-### 2. HTTP/2 状态机
+### 2. TCP 连接状态机
 
 ```go
-type StateMachine struct {
-    currentState State
-    transitions  map[StateTransition]State
+type TCPConnectionState struct {
+    dc     DirectConn
+    State  string
+    // ...
 }
 ```
 
 状态包括：
-- `WaitPreface`: 等待 HTTP/2 前导码
-- `WaitSetting`: 等待设置帧
-- `Connected`: 连接已建立，可以处理数据
+- `LISTEN` → `SYN-RECEIVED-1` → `SYN-RECEIVED-2` → `ESTABLISHED`: 建立连接
+- `CLOSE_WAIT` → `LAST_ACK` → `CLOSED`: client 主动关闭
+- `FIN_WAIT` → `CLOSED`: server 主动关闭
+- 任意一方发送 RST，直接进入 `CLOSED`
 
 ### 3. 并发安全设计
 
-- **TCPBuffer**: 使用原子操作和跳表实现并发安全
+- **Processor**: 连接状态只在一个 goroutine 中访问
+- **TCPBuffer**: 重组和读取通过 channel 解耦
 - **ConnSet**: 使用读写锁保护连接集合
-- **Emitter**: 使用 WaitGroup 管理 goroutine 生命周期
+- **Emitter**: 使用 WaitGroup 管理 goroutine 生命周期，退出时先关闭输入，消息写完后再关闭输出
 
 ### 4. 内存管理
 
@@ -282,9 +285,7 @@ type StateMachine struct {
 ## 🚀 性能优化
 
 ### 1. 网络处理优化
-- 使用 RAW Socket 减少内核态/用户态切换
-- 批量处理数据包
-- 零拷贝数据传输
+- 使用 BPF 过滤无关的数据包
 
 ### 2. 内存优化
 - 对象池复用
@@ -294,7 +295,6 @@ type StateMachine struct {
 ### 3. 并发优化
 - 输入输出分离处理
 - 多工作者并发转发
-- 无锁数据结构
 
 ## 🔒 安全考虑
 
@@ -304,15 +304,14 @@ type StateMachine struct {
 - 网络连接安全验证
 
 ### 2. 数据安全
-- 敏感数据过滤
+- 录制的数据包含完整的 header 和 body，请自行控制访问权限
+- 敏感数据过滤 (计划中)
 - 传输加密支持 (计划中)
-- 访问日志记录
 
 ## 🔮 扩展性设计
 
 ### 1. 插件扩展
 - 标准化的插件接口
-- 反射机制动态加载
 - 配置驱动的插件选择
 
 ### 2. 协议扩展
@@ -329,10 +328,8 @@ type StateMachine struct {
 
 ### 1. 日志系统
 - 分级日志记录
-- 结构化日志格式
-- 性能指标记录
 
-### 2. 指标收集
+### 2. 指标收集 (计划中)
 - 处理速率统计
 - 错误率监控
 - 资源使用情况
@@ -340,7 +337,6 @@ type StateMachine struct {
 ### 3. 调试支持
 - 详细的错误信息
 - 调试模式输出
-- 性能分析工具集成
 
 ## 🔄 部署架构
 

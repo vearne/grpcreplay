@@ -2,142 +2,170 @@ package http2
 
 import (
 	"bytes"
+	"io"
+	"sync"
+
 	"github.com/google/gopacket/layers"
 	"github.com/huandu/skiplist"
 	slog "github.com/vearne/simplelog"
-	"math"
-	"net"
-	"sync/atomic"
 )
 
-const MaxWindowSize = 65536
+const (
+	// MaxWindowSize 是启用 window scale 后 TCP 窗口的理论上限 (RFC 7323)
+	MaxWindowSize = 1 << 30
+	// MaxPendingSize 是等待空洞被填补时，最多缓存的乱序数据字节数。
+	// 超过该值说明抓包过程中丢了包，空洞不会再被填补。
+	MaxPendingSize = 16 << 20
+)
 
+// TCPBuffer 将乱序、重复的 TCP 段重组为有序的字节流。
+// SetExpectedSeq 和 AddTCP 只能由同一个 goroutine 调用，Read 只能由另一个 goroutine 调用，
+// 两者之间通过 dataChannel 传递数据。
 type TCPBuffer struct {
-	//The number of bytes of data currently cached
-	size              atomic.Int64
-	actualCanReadSize atomic.Int64
-	List              *skiplist.SkipList
-	expectedSeq       uint32
+	// 乱序到达的段, key 为段在字节流中的绝对偏移(uint64，不会回绕)
+	List *skiplist.SkipList
+	// List 中缓存的字节数
+	pendingSize int
+	// 期望的下一个序号，以及它对应的绝对偏移
+	expectedSeq uint32
+	nextOffset  uint64
+
 	//There is at most one reader to read
 	dataChannel chan []byte
 	closeChan   chan struct{}
+	closeOnce   sync.Once
 	buffer      *bytes.Buffer
 }
 
 // NewTCPBuffer creates and initializes a new TCPBuffer for managing ordered TCP packet delivery.
 func NewTCPBuffer() *TCPBuffer {
 	var sb TCPBuffer
-	sb.List = skiplist.New(skiplist.Uint32)
-	sb.size.Store(0)
-	sb.actualCanReadSize.Store(0)
-	sb.expectedSeq = 0
+	sb.List = skiplist.New(skiplist.Uint64)
 	sb.dataChannel = make(chan []byte, 100)
 	sb.closeChan = make(chan struct{})
 	sb.buffer = bytes.NewBuffer([]byte{})
 	return &sb
 }
 
+// SetExpectedSeq 设置字节流的起始序号，必须在第一次 AddTCP 之前调用
 func (sb *TCPBuffer) SetExpectedSeq(expectedSeq uint32) {
 	sb.expectedSeq = expectedSeq
 }
 
+// Close 可以重复调用。已经重组好的数据仍然可以被读取，读完之后 Read 返回 io.EOF
 func (sb *TCPBuffer) Close() {
-	close(sb.closeChan)
+	sb.closeOnce.Do(func() {
+		close(sb.closeChan)
+	})
 }
 
 // may block
 func (sb *TCPBuffer) Read(p []byte) (n int, err error) {
-	// First check buffer to avoid unnecessary channel operations
-	if sb.buffer.Len() > 0 {
-		n, err = sb.buffer.Read(p)
-		// err will only be nil
-		if err == nil {
-			sb.updateCounters(n)
-			return n, err
+	if sb.buffer.Len() <= 0 {
+		data, ok := sb.nextData()
+		if !ok {
+			return 0, io.EOF
 		}
-	} else {
 		sb.buffer.Reset()
+		sb.buffer.Write(data)
 	}
+	return sb.buffer.Read(p)
+}
 
-	// blocking util read success or error occur
+// nextData 阻塞直到有新的数据，或者 TCPBuffer 已关闭且数据已读完
+func (sb *TCPBuffer) nextData() ([]byte, bool) {
 	select {
-	case <-sb.closeChan:
-		return 0, net.ErrClosed
 	case data := <-sb.dataChannel:
-		if _, writeErr := sb.buffer.Write(data); writeErr != nil {
-			return 0, writeErr
-		}
+		return data, true
+	case <-sb.closeChan:
 	}
 
-	n, err = sb.buffer.Read(p)
-	sb.updateCounters(n)
-	slog.Debug("SocketBuffer.Read, got:%v bytes", n)
-	return n, err
+	// 已关闭，取走剩余的数据
+	select {
+	case data := <-sb.dataChannel:
+		return data, true
+	default:
+		return nil, false
+	}
 }
 
-// Helper method to avoid duplicate counter update code
-func (sb *TCPBuffer) updateCounters(n int) {
-	sb.size.Add(int64(-n))
-	sb.actualCanReadSize.Add(int64(-n))
-}
-
+// AddTCP 加入一个 TCP 段，并将已经连续的数据交给 reader
 func (sb *TCPBuffer) AddTCP(tcpPkg *layers.TCP) {
-	slog.Debug("[start]SocketBuffer.addTCP, size:%v, actualCanReadSize:%v, expectedSeq:%v",
-		sb.size.Load(), sb.actualCanReadSize.Load(), sb.expectedSeq)
-
-	// Discard packets outside the sliding window
-	if !validPackage(sb.expectedSeq, MaxWindowSize, tcpPkg.Seq) {
-		slog.Warn("[end]SocketBuffer.addTCP-discard packets outside the sliding window, "+
-			"size:%v, actualCanReadSize:%v, expectedSeq:%v",
-			sb.size.Load(), sb.actualCanReadSize.Load(), sb.expectedSeq)
+	payload := tcpPkg.Payload
+	if len(payload) <= 0 {
 		return
 	}
 
-	// duplicate package
-	if sb.List.Get(tcpPkg.Seq) != nil {
-		slog.Warn("[end]SocketBuffer.addTCP-duplicate package, size:%v, actualCanReadSize:%v, expectedSeq:%v",
-			sb.size.Load(), sb.actualCanReadSize.Load(), sb.expectedSeq)
-		return
-	}
-
-	ele := sb.List.Set(tcpPkg.Seq, tcpPkg)
-	sb.size.Add(int64(len(tcpPkg.Payload)))
-	needRemoveList := make([]*skiplist.Element, 0)
-
-	for ele != nil && sb.expectedSeq == tcpPkg.Seq {
-		// expect next sequence number
-		// sequence numbers may wrap around
-		payloadSize := uint32(len(tcpPkg.Payload))
-		sb.actualCanReadSize.Add(int64(payloadSize))
-		sb.expectedSeq = (tcpPkg.Seq + payloadSize) % math.MaxUint32
-
-		// push to channel
-		sb.dataChannel <- tcpPkg.Payload
-		needRemoveList = append(needRemoveList, ele)
-
-		ele = sb.List.Get(sb.expectedSeq)
-		if ele != nil {
-			tcpPkg = ele.Value.(*layers.TCP)
+	// 借助 uint32 的自然溢出处理序号回绕
+	distance := int64(int32(tcpPkg.Seq - sb.expectedSeq))
+	if distance < 0 {
+		// 重传的段, 可能同时携带了新数据
+		if -distance >= int64(len(payload)) {
+			slog.Debug("TCPBuffer.AddTCP-duplicate package, seq:%v, expectedSeq:%v",
+				tcpPkg.Seq, sb.expectedSeq)
+			return
 		}
+		payload = payload[-distance:]
+		distance = 0
+	} else if !validPackage(sb.expectedSeq, MaxWindowSize, tcpPkg.Seq) {
+		slog.Warn("TCPBuffer.AddTCP-discard packets outside the sliding window, seq:%v, expectedSeq:%v",
+			tcpPkg.Seq, sb.expectedSeq)
+		return
 	}
 
-	// remove
-	for _, element := range needRemoveList {
-		sb.List.RemoveElement(element)
-	}
+	sb.addPending(sb.nextOffset+uint64(distance), payload)
+	sb.flush()
 
-	slog.Debug("[end]SocketBuffer.addTCP, size:%v, actualCanReadSize:%v, expectedSeq:%v",
-		sb.size.Load(), sb.actualCanReadSize.Load(), sb.expectedSeq)
+	if sb.pendingSize > MaxPendingSize {
+		slog.Error("TCPBuffer.AddTCP-some packets were not captured, give up this connection, "+
+			"expectedSeq:%v, pendingSize:%v", sb.expectedSeq, sb.pendingSize)
+		sb.Close()
+	}
+}
+
+func (sb *TCPBuffer) addPending(offset uint64, payload []byte) {
+	if ele := sb.List.Get(offset); ele != nil {
+		old := ele.Value.([]byte)
+		if len(old) >= len(payload) {
+			return
+		}
+		sb.pendingSize -= len(old)
+	}
+	sb.List.Set(offset, payload)
+	sb.pendingSize += len(payload)
+}
+
+// flush 将从 nextOffset 开始的连续数据写入 dataChannel
+func (sb *TCPBuffer) flush() {
+	for ele := sb.List.Front(); ele != nil; ele = sb.List.Front() {
+		offset := ele.Key().(uint64)
+		if offset > sb.nextOffset {
+			// 存在空洞
+			return
+		}
+		data := ele.Value.([]byte)
+		sb.List.RemoveElement(ele)
+		sb.pendingSize -= len(data)
+
+		// 去掉与已交付数据重叠的部分
+		overlap := sb.nextOffset - offset
+		if overlap >= uint64(len(data)) {
+			continue
+		}
+		data = data[overlap:]
+
+		select {
+		case sb.dataChannel <- data:
+		case <-sb.closeChan:
+			return
+		}
+		sb.nextOffset += uint64(len(data))
+		sb.expectedSeq += uint32(len(data))
+	}
 }
 
 // validPackage checks if a packet sequence number falls within the valid window
 // considering 32-bit unsigned integer wrap-around.
 func validPackage(expectedSeq uint32, maxWindowSize uint32, pkgSeq uint32) bool {
-	rightBorder := (expectedSeq + maxWindowSize) % math.MaxUint32
-	// Handle wrap-around case
-	if rightBorder < expectedSeq {
-		return pkgSeq <= rightBorder || pkgSeq >= expectedSeq
-	}
-	// Normal case (no wrap-around)
-	return pkgSeq >= expectedSeq && pkgSeq <= rightBorder
+	return pkgSeq-expectedSeq <= maxWindowSize
 }

@@ -60,10 +60,7 @@ func (o *FileDirOutput) Write(msg *protocol.Message) (err error) {
 	if err != nil {
 		return err
 	}
-	_, err = o.logger.Write(data)
-	if err != nil {
-		return err
-	}
-	_, err = o.logger.Write([]byte{'\n', '\n'})
+	// 消息和分隔符必须一次写入，否则文件轮转可能发生在两者之间
+	_, err = o.logger.Write(append(data, '\n', '\n'))
 	return err
 }

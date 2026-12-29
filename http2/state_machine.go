@@ -21,8 +21,9 @@ const (
 	StateCloseWait = "CLOSE_WAIT"
 	// send ACk,FIN
 	StateLastAck = "LAST_ACK"
-	// send FIN
-	StateClosed = "CLOSED"
+	// send FIN, server 主动关闭连接
+	StateFinWait = "FIN_WAIT"
+	StateClosed  = "CLOSED"
 )
 const (
 	EventReceiveSYN = "RECEIVE_SYN"
@@ -32,12 +33,16 @@ const (
 	EventSendACK    = "SEND_ACK"
 	EventSendFIN    = "SEND_FIN"
 	EventReceiveRST = "RECEIVE_RST"
+	EventSendRST    = "SEND_RST"
 )
 
 type TCPConnectionState struct {
 	dc     DirectConn
 	State  string
 	States []string
+	// 双方发送的第一个数据字节的序号
+	clientSeq uint32
+	serverSeq uint32
 }
 
 // NewTCPConnection creates a new TCPConnectionState initialized in the LISTEN state with the provided direct connection.
@@ -79,26 +84,21 @@ func (p *TCPEventProcessor) OnEnter(toState string, args []interface{}) {
 	slog.Debug("OnEnter, DirectConn:%v, connection state -> %v", ts.dc.String(), toState)
 	// args []interface{}
 	// ts *TCPConnectionState, pkg *NetPkg, p *Processor
+	pkg := args[1].(*NetPkg)
+	proc := args[2].(*Processor)
 	switch ts.State {
+	case StateSynReceived1:
+		ts.clientSeq = pkg.TCP.Seq + 1
+	case StateSynReceived2:
+		ts.serverSeq = pkg.TCP.Seq + 1
 	case StateEstablished:
-		p := args[2].(*Processor)
-		hc := NewHttp2Conn(ts.dc, http2initialHeaderTableSize, p)
-		p.ConnRepository[ts.dc] = hc
-		// set sequence
-		/*
-			    client --> server
-				pkg.TCP.ACK
-				pkg.TCP.Seq
-		*/
-		pkg := args[1].(*NetPkg)
-		hc.Input.TCPBuffer.SetExpectedSeq(pkg.TCP.Seq + 1)
-		hc.Output.TCPBuffer.SetExpectedSeq(pkg.TCP.Ack)
-
+		hc := NewHttp2Conn(ts.dc, http2initialHeaderTableSize, proc)
+		hc.Input.TCPBuffer.SetExpectedSeq(ts.clientSeq)
+		hc.Output.TCPBuffer.SetExpectedSeq(ts.serverSeq)
+		proc.ConnRepository[ts.dc] = hc
 		slog.Info("TCPEventProcessor connection [ESTABLISHED], DirectConn:%v", ts.dc.String())
 	case StateClosed:
-		p := args[2].(*Processor)
-		delete(p.ConnStates, ts.dc)
-		delete(p.ConnRepository, ts.dc)
+		proc.closeConn(ts.dc)
 		slog.Info("TCPEventProcessor connection [CLOSED], DirectConn:%v", ts.dc.String())
 	}
 }
@@ -119,17 +119,38 @@ func InitTCPFSM(processor fsm.EventProcessor) *fsm.StateMachine {
 		{From: StateEstablished, Event: EventSendACK, To: StateEstablished, Action: "do-nothing"},
 		{From: StateSynReceived1, Event: EventReceiveSYN, To: StateSynReceived1, Action: "do-nothing"},
 		{From: StateSynReceived2, Event: EventSendSYNACK, To: StateSynReceived2, Action: "do-nothing"},
-		{From: StateListen, Event: EventSendACK, To: StateListen, Action: "do-nothing"},
 
-		// 2.
+		// 重传的握手包
+		{From: StateSynReceived2, Event: EventReceiveSYN, To: StateSynReceived2, Action: "do-nothing"},
+		{From: StateEstablished, Event: EventReceiveSYN, To: StateEstablished, Action: "do-nothing"},
+		{From: StateEstablished, Event: EventSendSYNACK, To: StateEstablished, Action: "do-nothing"},
+
+		// 2. client 主动关闭
 		{From: StateEstablished, Event: EventReceiveFIN, To: StateCloseWait, Action: "change-state"},
+		{From: StateCloseWait, Event: EventReceiveFIN, To: StateCloseWait, Action: "do-nothing"},
+		{From: StateCloseWait, Event: EventReceiveACK, To: StateCloseWait, Action: "do-nothing"},
 		{From: StateCloseWait, Event: EventSendACK, To: StateCloseWait, Action: "do-nothing"},
 		{From: StateCloseWait, Event: EventSendFIN, To: StateLastAck, Action: "change-state"},
+		{From: StateLastAck, Event: EventReceiveFIN, To: StateLastAck, Action: "do-nothing"},
+		{From: StateLastAck, Event: EventSendACK, To: StateLastAck, Action: "do-nothing"},
+		{From: StateLastAck, Event: EventSendFIN, To: StateLastAck, Action: "do-nothing"},
 		{From: StateLastAck, Event: EventReceiveACK, To: StateClosed, Action: "change-state"},
 
-		// 3.
-		{From: StateEstablished, Event: EventReceiveRST, To: StateClosed, Action: "change-state"},
-		{From: StateListen, Event: EventReceiveRST, To: StateClosed, Action: "change-state"},
+		// 3. server 主动关闭
+		{From: StateEstablished, Event: EventSendFIN, To: StateFinWait, Action: "change-state"},
+		{From: StateFinWait, Event: EventSendFIN, To: StateFinWait, Action: "do-nothing"},
+		{From: StateFinWait, Event: EventSendACK, To: StateFinWait, Action: "do-nothing"},
+		{From: StateFinWait, Event: EventReceiveACK, To: StateFinWait, Action: "do-nothing"},
+		{From: StateFinWait, Event: EventReceiveFIN, To: StateClosed, Action: "change-state"},
+	}
+
+	// 4. 任意一方发送 RST，连接立即关闭
+	for _, state := range []string{StateListen, StateSynReceived1, StateSynReceived2,
+		StateEstablished, StateCloseWait, StateLastAck, StateFinWait} {
+		transitions = append(transitions,
+			fsm.Transition{From: state, Event: EventReceiveRST, To: StateClosed, Action: "change-state"},
+			fsm.Transition{From: state, Event: EventSendRST, To: StateClosed, Action: "change-state"},
+		)
 	}
 
 	return fsm.NewStateMachine(delegate, transitions...)

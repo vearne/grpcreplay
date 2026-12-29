@@ -52,6 +52,10 @@ func (c CodecSimple) Marshal(msg *Message) ([]byte, error) {
 func (c CodecSimple) Unmarshal(data []byte, msg *Message) error {
 	var err error
 	lines := bytes.Split(data, []byte{'\n'})
+	// 至少包含 meta、method、request 三行
+	if len(lines) < 3 {
+		return consts.ErrProtocal
+	}
 	// line 1
 	line1 := string(lines[0])
 	strList := strings.Split(line1, " ")
