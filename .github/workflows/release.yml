@@ -66,54 +66,10 @@ jobs:
           path: ${{ env.PACKAGE }}
           if-no-files-found: error
 
-  # 两个 Darwin 目标共用一台 macos-15，避免同时申请两台 Mac 时排队失败
-  # macos-15 是 arm64；SDK 自带两种架构的 libpcap，可以在上面交叉编译 amd64
-  build-darwin:
-    needs: test
-    runs-on: macos-15
-    steps:
-      - name: checkout
-        uses: actions/checkout@v7
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.25'
-      - name: Build darwin/arm64
-        env:
-          GOOS: darwin
-          GOARCH: arm64
-          PACKAGE: grpcr-${{ github.ref_name }}-darwin-arm64.tar.gz
-        run: |
-          # 版本号以 tag 为准，覆盖 Makefile 中的 VERSION
-          make build VERSION="$GITHUB_REF_NAME"
-          ./grpcr --version | grep -F "$GITHUB_REF_NAME"
-          tar -zcvf "$PACKAGE" ./grpcr
-      - name: Upload darwin/arm64 artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: grpcr-${{ github.ref_name }}-darwin-arm64.tar.gz
-          path: grpcr-${{ github.ref_name }}-darwin-arm64.tar.gz
-          if-no-files-found: error
-      - name: Build darwin/amd64
-        env:
-          GOOS: darwin
-          GOARCH: amd64
-          PACKAGE: grpcr-${{ github.ref_name }}-darwin-amd64.tar.gz
-        run: |
-          make build VERSION="$GITHUB_REF_NAME"
-          # amd64 程序无法在 arm64 runner 上直接运行，跳过版本检查
-          tar -zcvf "$PACKAGE" ./grpcr
-      - name: Upload darwin/amd64 artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: grpcr-${{ github.ref_name }}-darwin-amd64.tar.gz
-          path: grpcr-${{ github.ref_name }}-darwin-amd64.tar.gz
-          if-no-files-found: error
-
+  # GitHub Release 只发布 Linux 包。macOS 依赖本机 libpcap，由使用者本地编译。
   release:
     needs:
       - build
-      - build-darwin
     runs-on: ubuntu-22.04
     permissions:
       contents: write
