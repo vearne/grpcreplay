@@ -29,11 +29,11 @@ func (o *StdOutput) Write(msg *protocol.Message) (err error) {
 		return err
 	}
 
-	_, err = os.Stderr.Write(data)
+	_, err = os.Stdout.Write(data)
 	if err != nil {
 		return err
 	}
 	// make it more readable
-	_, err = os.Stderr.Write([]byte{'\n', '\n'})
+	_, err = os.Stdout.Write([]byte{'\n', '\n'})
 	return err
 }

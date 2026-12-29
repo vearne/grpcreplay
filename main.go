@@ -3,12 +3,15 @@ package main
 import (
 	"flag"
 	"fmt"
+	"github.com/pkg/errors"
 	"github.com/vearne/grpcreplay/biz"
 	"github.com/vearne/grpcreplay/config"
 	"github.com/vearne/grpcreplay/consts"
 	"github.com/vearne/grpcreplay/http2"
+	"github.com/vearne/grpcreplay/protocol"
 	"github.com/vearne/grpcreplay/util"
 	slog "github.com/vearne/simplelog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -82,6 +85,9 @@ func init() {
 	flag.IntVar(&settings.OutputGRPCWorkerNumber, "output-grpc-worker-number", 5,
 		"multiple workers call services concurrently")
 
+	flag.DurationVar(&settings.OutputGRPCTimeout, "output-grpc-timeout", 30*time.Second,
+		"timeout of a single replayed call")
+
 	flag.Var(&config.MultiStringOption{Params: &settings.OutputFileDir},
 		"output-file-directory",
 		`Write incoming requests to file:
@@ -151,6 +157,9 @@ func main() {
 		return
 	}
 
+	if err := validateSettings(&settings); err != nil {
+		slog.Fatal("invalid settings:%v", err)
+	}
 	parseSettings(&settings)
 	printSettings(&settings)
 
@@ -164,7 +173,7 @@ func main() {
 
 	slog.Info("plugins:%v", plugins)
 
-	go emitter.Start(plugins)
+	emitter.Start(plugins)
 
 	closeCh := make(chan int)
 	if settings.ExitAfter > 0 {
@@ -184,16 +193,63 @@ func main() {
 	case <-closeCh:
 		exit = 0
 	}
-	//emitter.Close()
 	slog.Info("shutting down...")
+	// 再次收到信号时，不再等待未处理完的消息
+	go func() {
+		<-c
+		slog.Warn("forced to exit")
+		os.Exit(1)
+	}()
 	emitter.Close()
 	os.Exit(exit)
+}
+
+// validateSettings 检查配置是否合法，避免启动之后才发现无法工作
+func validateSettings(settings *config.AppSettings) error {
+	if len(settings.InputRAW)+len(settings.InputFileDir)+len(settings.InputRocketMQNameServer) <= 0 {
+		return errors.New("at least one input is required")
+	}
+	if !settings.OutputStdout && len(settings.OutputGRPC)+len(settings.OutputFileDir)+
+		len(settings.OutputRocketMQNameServer) <= 0 {
+		return errors.New("at least one output is required")
+	}
+	for _, item := range settings.InputRAW {
+		if _, _, err := net.SplitHostPort(item); err != nil {
+			return errors.Wrap(err, "input-raw")
+		}
+	}
+	if protocol.GetCodec(settings.Codec) == nil {
+		return errors.Errorf("unknown codec:%q", settings.Codec)
+	}
+	if len(settings.InputFileDir) > 0 {
+		if !(settings.InputFileReplaySpeed > 0) {
+			return errors.Errorf("input-file-replay-speed must be greater than 0, got:%v",
+				settings.InputFileReplaySpeed)
+		}
+		if settings.InputFileReadDepth <= 0 {
+			return errors.Errorf("input-file-read-depth must be greater than 0, got:%v",
+				settings.InputFileReadDepth)
+		}
+	}
+	if len(settings.OutputGRPC) > 0 {
+		if settings.OutputGRPCWorkerNumber <= 0 {
+			return errors.Errorf("output-grpc-worker-number must be greater than 0, got:%v",
+				settings.OutputGRPCWorkerNumber)
+		}
+		if settings.OutputGRPCTimeout <= 0 {
+			return errors.Errorf("output-grpc-timeout must be greater than 0, got:%v",
+				settings.OutputGRPCTimeout)
+		}
+	}
+	return nil
 }
 
 // parseSettings processes the proto file path in the application settings, populates the list of proto files, and sets the default HTTP/2 wait timeout.
 // If the proto file path is a directory, all files within it are added; if it is a file, only that file is used.
 // Terminates the application with a fatal log if the specified path does not exist or cannot be accessed.
 func parseSettings(settings *config.AppSettings) {
+	http2.WaitDefaultDuration = settings.WaitDefaultDuration
+
 	settings.ProtoFileStr = strings.TrimSpace(settings.ProtoFileStr)
 	if len(settings.ProtoFileStr) <= 0 {
 		return
@@ -218,8 +274,6 @@ func parseSettings(settings *config.AppSettings) {
 	} else {
 		settings.ProtoFiles = []string{settings.ProtoFileStr}
 	}
-
-	http2.WaitDefaultDuration = settings.WaitDefaultDuration
 }
 
 // printSettings logs the current application configuration settings for input, output, proto files, and wait timeout.

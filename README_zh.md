@@ -106,6 +106,10 @@ sudo -s
 ```
 --input-file-replay-speed=10
 ```
+提示: 每次重放调用都有超时时间(默认30s)，可以使用 `output-grpc-timeout` 调整
+```
+--output-grpc-timeout=5s
+```
 
 捕获"127.0.0.1:35001"上的gRPC请求，只保留method后缀为Time的请求，并打印在控制台中
 ```

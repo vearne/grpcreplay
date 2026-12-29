@@ -46,20 +46,25 @@ func (e *Emitter) Start(plugins *InOutPlugins) {
 	}
 }
 
-// Close 关闭所有 goroutine 并等待它们完成。
-// 该方法会依次关闭所有插件（如果它们实现了 io.Closer 接口），
-// 然后等待所有处理 goroutine 完成，确保优雅关闭。
+// Close 按数据流的方向依次关闭所有插件，确保优雅关闭：
+// 先关闭输入插件，等待已读取的消息全部写入输出插件，最后再关闭输出插件。
 func (e *Emitter) Close() {
-	for _, p := range e.plugins.All {
-		if cp, ok := p.(io.Closer); ok {
-			cp.Close()
+	if e.plugins == nil {
+		return
+	}
+	for _, in := range e.plugins.Inputs {
+		if err := in.Close(); err != nil {
+			slog.Warn("[EMITTER] close input:%v", err)
 		}
 	}
-	if len(e.plugins.All) > 0 {
-		// wait for everything to stop
-		e.Wait()
+	// wait for everything to stop
+	e.Wait()
+	for _, out := range e.plugins.Outputs {
+		if err := out.Close(); err != nil {
+			slog.Warn("[EMITTER] close output:%v", err)
+		}
 	}
-	e.plugins.All = nil // avoid Close to make changes again
+	e.plugins = nil // avoid Close to make changes again
 }
 
 // CopyMulty 从一个读取器复制数据到多个写入器。

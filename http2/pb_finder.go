@@ -23,6 +23,14 @@ type MethodInputOutput struct {
 	OutType proto.Message
 }
 
+// clone return a fresh copy – no shared state
+func (m *MethodInputOutput) clone() *MethodInputOutput {
+	return &MethodInputOutput{
+		InType:  proto.Clone(m.InType),
+		OutType: proto.Clone(m.OutType),
+	}
+}
+
 type PBFinder interface {
 	// svcAndMethod looks like"/helloworld.Greeter/SayHello"
 	Get(svcAndMethod string) (*MethodInputOutput, error)
@@ -45,13 +53,7 @@ func NewPBFinderDelegate(ds grpcurl.DescriptorSource) *PBFinderDelegate {
 func (f *PBFinderDelegate) Get(svcAndMethod string) (*MethodInputOutput, error) {
 	if v, ok := f.innerCache.Get(svcAndMethod); ok {
 		slog.Debug("PBFinderDelegate.Get,svcAndMethod:%v, hit cache", svcAndMethod)
-
-		cached := v.(*MethodInputOutput)
-		// return a fresh copy – no shared state
-		return &MethodInputOutput{
-			InType:  proto.Clone(cached.InType),
-			OutType: proto.Clone(cached.OutType),
-		}, nil
+		return v.(*MethodInputOutput).clone(), nil
 	}
 
 	m, err := f.Find(svcAndMethod)
@@ -61,7 +63,7 @@ func (f *PBFinderDelegate) Get(svcAndMethod string) (*MethodInputOutput, error) 
 	}
 
 	f.innerCache.Set(svcAndMethod, m, cache.NoExpiration)
-	return m, nil
+	return m.clone(), nil
 }
 
 func (f *PBFinderDelegate) Find(svcAndMethod string) (*MethodInputOutput, error) {
@@ -78,6 +80,9 @@ func (f *PBFinderDelegate) Find(svcAndMethod string) (*MethodInputOutput, error)
 			svc, method, dsc)
 	}
 	mtd := sd.FindMethodByName(method)
+	if mtd == nil {
+		return nil, fmt.Errorf("method not found,service:%v,method:%v", svc, method)
+	}
 	inType, err := getDataType(mtd.GetInputType())
 	if err != nil {
 		slog.Error("Find, svc:%v, method:%v, error:%v", svc, method, err)

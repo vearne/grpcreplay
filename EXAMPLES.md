@@ -11,6 +11,9 @@
 
 ## 🚀 基础使用
 
+> 示例中的 `127.0.0.1` 仅用于说明参数格式。client 和 server 必须位于不同的主机，
+> 抓包时请换成网卡的实际地址或 `0.0.0.0`。
+
 ### 1. 简单的流量捕获
 
 **场景**: 捕获本地 gRPC 服务的流量并在控制台显示
@@ -98,7 +101,7 @@ sudo ./grpcr \
 **场景**: 控制重放速率避免目标服务过载
 
 ```bash
-# 限制每秒最多处理 100 个请求
+# 限制每秒最多处理 100 个请求，超出的请求会被丢弃，而不是延后处理
 sudo ./grpcr \
   --input-raw="127.0.0.1:8080" \
   --output-grpc="grpc://target-server:8080" \
@@ -201,7 +204,7 @@ sudo systemctl status grpcreplay
 
 **Dockerfile**:
 ```dockerfile
-FROM golang:1.23-alpine AS builder
+FROM golang:1.25-alpine AS builder
 
 # 安装依赖
 RUN apk add --no-cache libpcap-dev gcc musl-dev
@@ -367,9 +370,6 @@ sudo ./grpcr --input-raw="127.0.0.1:8080" --output-stdout
 
 **性能监控**:
 ```bash
-# 使用 pprof 进行性能分析
-go tool pprof http://localhost:6060/debug/pprof/profile
-
 # 监控资源使用
 top -p $(pgrep grpcr)
 ```
@@ -396,13 +396,14 @@ sudo useradd -r -s /bin/false grpcreplay
 sudo usermod -aG sudo grpcreplay
 ```
 
-**数据脱敏**:
+**避免录制敏感接口**:
 ```bash
-# 使用过滤器排除敏感接口
+# 目前只支持按方法名包含，请列出允许录制的方法
+# 注意: Go 的正则表达式不支持 (?!...) 这样的断言
 sudo ./grpcr \
   --input-raw="0.0.0.0:8080" \
   --output-stdout \
-  --include-filter-method-match="^(?!.*/(Login|Password|Secret)).*$"
+  --include-filter-method-match="^/(UserService|OrderService)/(Get|List).*$"
 ```
 
 ### 2. 监控和告警
@@ -424,21 +425,10 @@ fi
 echo "grpcreplay is running normally"
 ```
 
-**日志轮转配置** (`/etc/logrotate.d/grpcreplay`):
-```
-/var/log/grpcreplay/*.log {
-    daily
-    rotate 7
-    compress
-    delaycompress
-    missingok
-    notifempty
-    create 644 root root
-    postrotate
-        systemctl reload grpcreplay
-    endscript
-}
-```
+**文件轮转**:
+
+grpcreplay 会自行轮转和压缩录制文件，不需要配置 logrotate。
+可以使用 `--output-file-max-size`、`--output-file-max-backups`、`--output-file-max-age` 调整保留策略。
 
 ### 3. 容量规划
 
@@ -478,10 +468,9 @@ sudo ./grpcr \
   --output-grpc="grpc://test-server:8080"
 ```
 
-**A/B 测试**:
+**同时发往两个版本**:
 ```bash
-# 将 50% 流量发送到新版本服务
-# (需要在应用层实现流量分割逻辑)
+# 每个请求都会发往两个服务，不支持按比例分流
 sudo ./grpcr \
   --input-raw="0.0.0.0:8080" \
   --output-grpc="grpc://service-v1:8080" \
@@ -499,9 +488,11 @@ sudo ./grpcr \
 
 set -e
 
-# 下载最新版本
-wget https://github.com/vearne/grpcreplay/releases/latest/download/grpcr-linux-amd64.tar.gz
-tar -xzf grpcr-linux-amd64.tar.gz
+# 下载指定版本，用法: ./deploy.sh <版本号，与 release 的 tag 一致>
+VERSION=${1:?version is required}
+PACKAGE="grpcr-${VERSION}-linux-amd64.tar.gz"
+wget "https://github.com/vearne/grpcreplay/releases/download/${VERSION}/${PACKAGE}"
+tar -xzf "$PACKAGE"
 
 # 停止旧服务
 sudo systemctl stop grpcreplay

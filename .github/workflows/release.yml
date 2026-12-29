@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+      - name: install libpcap-dev
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+      - name: remove dirs
+        run: rm -rf example test
+      - name: Test
+        run: go test -v -race ./...
+
+  # 依赖 CGO(libpcap)，不能像纯 Go 项目那样直接交叉编译，因此使用对应平台的 runner
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          # 使用较旧的 Ubuntu，降低对目标机器 glibc 版本的要求
+          - runner: ubuntu-22.04
+            goos: linux
+            goarch: amd64
+          - runner: ubuntu-22.04-arm
+            goos: linux
+            goarch: arm64
+          - runner: macos-15
+            goos: darwin
+            goarch: arm64
+          # macOS SDK 自带两种架构的 libpcap，可以在 arm64 上编译 amd64
+          - runner: macos-15
+            goos: darwin
+            goarch: amd64
+    runs-on: ${{ matrix.runner }}
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      PACKAGE: grpcr-${{ github.ref_name }}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+      - name: install libpcap-dev
+        if: matrix.goos == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+      - name: Build
+        # 版本号以 tag 为准，覆盖 Makefile 中的 VERSION
+        run: make build VERSION="$GITHUB_REF_NAME"
+      - name: Check version
+        # darwin/amd64 的程序无法保证能在 arm64 的 runner 上运行
+        if: matrix.goos == 'linux' || matrix.goarch == 'arm64'
+        run: ./grpcr --version | grep -F "$GITHUB_REF_NAME"
+      - name: Package
+        run: tar -zcvf "$PACKAGE" ./grpcr
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ env.PACKAGE }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create checksums
+        working-directory: dist
+        run: sha256sum grpcr-*.tar.gz > checksums.txt
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/grpcr-*.tar.gz
+            dist/checksums.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          # 形如 v0.3.0-rc1 的 tag 标记为预发布
+          prerelease: ${{ contains(github.ref_name, '-') }}

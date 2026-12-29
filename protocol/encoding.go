@@ -26,7 +26,7 @@ func RegisterCodec(codec Codec) {
 	registeredCodecs[contentSubtype] = codec
 }
 
-// The content-subtype is expected to be lowercase.
+// GetCodec 返回指定名称的 Codec(不区分大小写)，不存在时返回 nil
 func GetCodec(codecType string) Codec {
-	return registeredCodecs[codecType]
+	return registeredCodecs[strings.ToLower(codecType)]
 }

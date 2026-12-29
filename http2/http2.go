@@ -14,9 +14,9 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"io"
+	"math"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -26,7 +26,11 @@ var (
 
 const (
 	PseudoHeaderPath = ":path"
+	// gRPC 消息头: 压缩标记(1) + 长度(4)
+	grpcHeaderSize = 5
 )
+
+var errInvalidPadding = errors.New("invalid padding length")
 
 const (
 	// http://http2.github.io/http2-spec/#SettingValues
@@ -122,27 +126,38 @@ func (s http2Setting) String() string {
 type Http2Conn struct {
 	DirectConn DirectConn
 
-	Streams [StreamArraySize]*Stream
 	// ###### for input ######
 	Input *MessageParser
 	// ###### for output ######
 	Output *MessageParser
 
-	Processor          *Processor
-	RecordResponse     bool
-	MaxHeaderStringLen uint32
+	Processor      *Processor
+	RecordResponse bool
+
+	// 只保存尚未结束的 stream
+	mu         sync.Mutex
+	streams    map[uint32]*Stream
+	maxInputID uint32 // 已经收到过的请求的最大 StreamID
 }
 
+// MessageParser 保存一个方向上的解析状态，只会被一个 goroutine 使用
 type MessageParser struct {
-	TCPBuffer           *TCPBuffer
-	MaxDynamicTableSize uint32
-	HeaderDecoder       *hpack.Decoder
+	TCPBuffer     *TCPBuffer
+	HeaderDecoder *hpack.Decoder
+
+	// 尚未结束的 header block (HEADERS + CONTINUATION...)
+	headerBlock     []byte
+	headerStreamID  uint32
+	headerEndStream bool
+	headerPending   bool
 }
 
 func NewMessageParser(maxDynamicTableSize uint32) *MessageParser {
 	var p MessageParser
-	p.MaxDynamicTableSize = maxDynamicTableSize
 	p.HeaderDecoder = hpack.NewDecoder(maxDynamicTableSize, nil)
+	// 动态表的实际大小由编码方在 header block 中通知。
+	// 我们只是旁观者，对端是否允许该大小由通信双方保证，这里不做限制。
+	p.HeaderDecoder.SetAllowedMaxDynamicTableSize(math.MaxUint32)
 	p.TCPBuffer = NewTCPBuffer()
 	return &p
 }
@@ -152,102 +167,96 @@ func NewHttp2Conn(conn DirectConn, maxDynamicTableSize uint32, p *Processor) *Ht
 	hc.DirectConn = conn
 	hc.Input = NewMessageParser(maxDynamicTableSize)
 	hc.Output = NewMessageParser(maxDynamicTableSize)
-
-	slog.Info("create Http2Conn, MaxDynamicTableSize:%v", maxDynamicTableSize)
-	for i := 0; i < StreamArraySize; i++ {
-		hc.Streams[i] = NewStream(p.RecordResponse)
-	}
-
+	hc.streams = make(map[uint32]*Stream)
 	hc.Processor = p
 	hc.RecordResponse = p.RecordResponse
-	hc.MaxHeaderStringLen = 16 << 20
 
-	go hc.DealInput()
+	slog.Info("create Http2Conn, MaxDynamicTableSize:%v", maxDynamicTableSize)
+
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		hc.DealInput()
+	}()
 	if hc.RecordResponse {
-		go hc.DealOutput()
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			hc.DealOutput()
+		}()
 	}
 	return &hc
 }
 
+// Close 通知解析 goroutine 在处理完已收到的数据后退出，可以重复调用
+func (hc *Http2Conn) Close() {
+	hc.Input.TCPBuffer.Close()
+	hc.Output.TCPBuffer.Close()
+}
+
 func (hc *Http2Conn) DealOutput() {
 	dc := hc.DirectConn.Reverse()
-	slog.Debug("[start]Http2Conn.DealOutput, Connection:%v", dc.String())
+	hc.deal(dc, hc.Output.TCPBuffer, false)
+}
 
-	var err error
-	var fb *FrameBase
+func (hc *Http2Conn) DealInput() {
+	// client 发送的第一段数据必须是 connection preface
+	preface := make([]byte, ConnectionPrefaceSize)
+	_, err := io.ReadFull(hc.Input.TCPBuffer, preface)
+	if err != nil || !IsConnPreface(preface) {
+		slog.Warn("Http2Conn.DealInput, not a HTTP/2 connection, Connection:%v, error:%v",
+			hc.DirectConn.String(), err)
+		hc.Close()
+		return
+	}
+	hc.deal(hc.DirectConn, hc.Input.TCPBuffer, true)
+}
+
+// deal 逐帧读取并处理一个方向上的数据，直到连接关闭或发生不可恢复的错误
+func (hc *Http2Conn) deal(dc DirectConn, reader io.Reader, inputFlag bool) {
+	slog.Debug("[start]Http2Conn.deal, Connection:%v", dc.String())
+	// 任一方向无法继续解析时，整个连接都不再有意义。
+	// 同时避免无人读取的 TCPBuffer 阻塞 Processor。
+	defer hc.Close()
 
 	for {
-		slog.Debug("Http2Conn.DealOutput, Connection:%v", dc.String())
-		buf := make([]byte, HeaderSize)
-		_, err = io.ReadFull(hc.Output.TCPBuffer, buf)
-		if err != nil {
-			slog.Warn("Http2Conn.DealOutput, ReadFull:%v", err)
+		fb, err := readFrame(reader, dc, inputFlag)
+		if err == io.EOF {
 			break
 		}
-
-		slog.Debug("Http2Conn.DealOutput, ParseFrameBase, Connection:%v", dc.String())
-		fb, err = ParseFrameBase(buf, hc.DirectConn.Reverse(), false)
 		if err != nil {
-			slog.Error("ProcessTCPPkg error:%v", err)
+			slog.Warn("Http2Conn.deal, Connection:%v, readFrame:%v", dc.String(), err)
 			break
 		}
 		slog.Debug("Connection:%v,  FrameType:%v,  streamID:%v, len(payload):%v",
 			dc.String(), GetFrameType(fb.Type), fb.StreamID, fb.Length)
 
-		// Separate processing according to frame type
-		buf = make([]byte, fb.Length)
-		if fb.Length > 0 {
-			_, err = io.ReadFull(hc.Output.TCPBuffer, buf)
-			if err != nil {
-				slog.Warn("Http2Conn.DealOutput, ReadFull:%v", err)
-				break
-			}
-		}
-		fb.Payload = buf
-		hc.ProcessFrame(fb)
-	}
-}
-
-func (hc *Http2Conn) DealInput() {
-	slog.Debug("[start]Http2Conn.DealInput, Connection:%v", hc.DirectConn.String())
-
-	var err error
-	var fb *FrameBase
-	for {
-		slog.Debug("Http2Conn.DealInput, Connection:%v", hc.DirectConn.String())
-		buf := make([]byte, HeaderSize)
-		_, err = io.ReadFull(hc.Input.TCPBuffer, buf)
-		if err != nil {
-			slog.Warn("Http2Conn.DealInput, ReadFull:%v", err)
+		if err = hc.ProcessFrame(fb); err != nil {
+			slog.Error("Http2Conn.deal, give up this connection, Connection:%v, error:%v", dc.String(), err)
 			break
 		}
-
-		slog.Debug("Http2Conn.DealInput, ParseFrameBase, Connection:%v", hc.DirectConn.String())
-		fb, err = ParseFrameBase(buf, hc.DirectConn, true)
-		if err != nil {
-			slog.Error("ProcessTCPPkg error:%v", err)
-			break
-		}
-		slog.Debug("Connection:%v,  FrameType:%v,  streamID:%v, len(payload):%v",
-			hc.DirectConn.String(), GetFrameType(fb.Type), fb.StreamID, fb.Length)
-
-		// Separate processing according to frame type
-		buf = make([]byte, fb.Length)
-		if fb.Length > 0 {
-			_, err = io.ReadFull(hc.Input.TCPBuffer, buf)
-			if err != nil {
-				slog.Warn("Http2Conn.deal, ReadFull:%v", err)
-				break
-			}
-		}
-		fb.Payload = buf
-		hc.ProcessFrame(fb)
 	}
-
-	slog.Debug("[end]Http2Conn.deal, Connection:%v", hc.DirectConn.String())
+	slog.Debug("[end]Http2Conn.deal, Connection:%v", dc.String())
 }
 
-func (hc *Http2Conn) ProcessFrame(f *FrameBase) {
+func readFrame(reader io.Reader, dc DirectConn, inputFlag bool) (*FrameBase, error) {
+	buf := make([]byte, HeaderSize)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		return nil, err
+	}
+	fb, err := ParseFrameBase(buf, dc, inputFlag)
+	if err != nil {
+		return nil, err
+	}
+	fb.Payload = make([]byte, fb.Length)
+	if _, err = io.ReadFull(reader, fb.Payload); err != nil {
+		return nil, fmt.Errorf("incomplete frame:%w", err)
+	}
+	return fb, nil
+}
+
+// ProcessFrame 处理一帧。返回 error 表示该连接后续的数据都无法再被正确解析。
+func (hc *Http2Conn) ProcessFrame(f *FrameBase) error {
 	slog.Debug("[ProcessFrame]: Connection:%v, StreamID:%v, %v",
 		f.DirectConn.String(), f.StreamID, GetFrameType(f.Type))
 
@@ -257,227 +266,165 @@ func (hc *Http2Conn) ProcessFrame(f *FrameBase) {
 		hc.processFrameData(f)
 	case FrameTypeHeader:
 		// parse header
-		hc.processFrameHeader(f)
+		return hc.processFrameHeader(f)
 	case FrameTypeContinuation:
-		hc.processFrameContinuation(f)
+		return hc.processFrameContinuation(f)
 	case FrameTypeRSTStream:
 		// close stream
-		hc.processFrameRSTStream(f)
-	case FrameTypeGoAway:
-		// close connection
-		hc.processFrameGoAway(f)
-	case FrameTypeSetting:
-		hc.processFrameSetting(f)
+		hc.removeStream(f.StreamID)
 	default:
+		// GOAWAY 之后，已经发出的请求仍会继续完成，连接的清理由 TCP 状态机负责
 		// ignore the frame
 		slog.Debug("ignore Frame:%v", GetFrameType(f.Type))
 	}
+	return nil
+}
+
+func (hc *Http2Conn) getStream(streamID uint32) *Stream {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	return hc.streams[streamID]
+}
+
+func (hc *Http2Conn) removeStream(streamID uint32) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	delete(hc.streams, streamID)
+}
+
+// openStream 返回 HEADERS 帧对应的 stream，必要时创建。
+// 如果 stream 已经结束(比如被 RST_STREAM 重置)，返回 nil。
+func (hc *Http2Conn) openStream(streamID uint32, inputFlag bool) *Stream {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+
+	stream, ok := hc.streams[streamID]
+	// client 使用的 StreamID 是递增的
+	if !ok && streamID > hc.maxInputID {
+		stream = NewStream(streamID, hc.RecordResponse)
+		hc.streams[streamID] = stream
+	}
+	if inputFlag && streamID > hc.maxInputID {
+		hc.maxInputID = streamID
+	}
+	return stream
+}
+
+func (hc *Http2Conn) parser(inputFlag bool) *MessageParser {
+	if inputFlag {
+		return hc.Input
+	}
+	return hc.Output
 }
 
 func (hc *Http2Conn) processFrameData(f *FrameBase) {
-	// Set the state of the stream
-	stream := hc.Streams[f.StreamID%StreamArraySize]
-	atomic.StoreUint32(&stream.StreamID, f.StreamID)
-
-	//Is it input or output?
-	if f.InputFlag {
-		hc._processFrameData(f, stream.Request)
-		if stream.Request.EndStream.Load() {
-			stream.done <- struct{}{}
-		}
-	} else {
-		hc._processFrameData(f, stream.Response)
+	stream := hc.getStream(f.StreamID)
+	if stream == nil {
+		slog.Debug("processFrameData, stream:%v has been closed", f.StreamID)
+		return
 	}
 
-	if !hc.RecordResponse && stream.Request.EndStream.Load() {
-		hc.FinishStream(stream)
-	} else if hc.RecordResponse && stream.Response.EndStream.Load() {
-		WaitTimeout(stream.done, WaitDefaultDuration)
-		hc.FinishStream(stream)
-	}
-}
-
-func (hc *Http2Conn) FinishStream(stream *Stream) {
-	slog.Debug("FinishStream, streamId:%v", stream.StreamID)
-	pMsg, pErr := stream.toMsg(hc.Processor.Finder)
-	if pErr == nil {
-		hc.Processor.OutputChan <- pMsg
-	} else {
-		slog.Warn("stream.toMsg, streamID:%v, error:%v", stream.StreamID, pErr)
-	}
-	stream.Reset()
-}
-
-func (hc *Http2Conn) _processFrameData(f *FrameBase, item *HTTPItem) {
 	fd, err := ParseFrameData(f)
 	if err != nil {
 		slog.Error("ParseFrameData:%v", err)
 		return
 	}
-
-	item.EndStream.Store(fd.EndStream)
-
 	slog.Debug("processFrameData, Stream:%v, Padded:%v, PadLength:%v, EndStream:%v, len(fd.Data):%v",
 		f.StreamID, fd.Padded, fd.PadLength, fd.EndStream, len(fd.Data))
 
-	var gzipReader *gzip.Reader
-
-	// Convert protobuf to JSON string
-	if len(fd.Data) > 0 {
-		msg, _ := fd.ParseGRPCMessage()
-		// Compression is turned on
-		if msg.PayloadFormat == compressionMade {
-			slog.Debug("msg.PayloadFormat == compressionMade")
-			// only support gzip
-			gzipReader, err = gzip.NewReader(bytes.NewReader(msg.EncodedMessage))
-			if err != nil {
-				slog.Error("processFrameData, gunzip error:%v", err)
-				return
-			}
-			defer gzipReader.Close()
-			msg.EncodedMessage, err = io.ReadAll(gzipReader)
-			if err != nil {
-				slog.Error("processFrameData, gunzip error:%v", err)
-				return
-			}
-		}
-
-		slog.Debug("len(msg.EncodedMessage):%v", len(msg.EncodedMessage))
-		_, err = item.DataBuf.Write(msg.EncodedMessage)
-		if err != nil {
-			slog.Error("processFrameData, gunzip error:%v", err)
-		}
+	// 一条 gRPC 消息可能被拆分到多个 DATA 帧中，这里只累积原始数据，stream 结束时再解析
+	item := stream.item(f.InputFlag)
+	if _, err = item.DataBuf.Write(fd.Data); err != nil {
+		slog.Error("processFrameData, write error:%v", err)
+	}
+	if fd.EndStream {
+		hc.endStream(stream, f.InputFlag)
 	}
 }
 
-func (hc *Http2Conn) processFrameHeader(f *FrameBase) {
-	// Set the state of the stream
-	stream := hc.Streams[f.StreamID%StreamArraySize]
-	atomic.StoreUint32(&stream.StreamID, f.StreamID)
-
-	//Is it input or output?
-	if f.InputFlag {
-		hc._processFrameHeader(f, hc.Input, stream.Request)
-		if stream.Request.EndStream.Load() {
-			stream.done <- struct{}{}
-		}
-	} else {
-		hc._processFrameHeader(f, hc.Output, stream.Response)
-	}
-
-	if !hc.RecordResponse && stream.Request.EndStream.Load() {
-		hc.FinishStream(stream)
-	} else if hc.RecordResponse && stream.Response.EndStream.Load() {
-		WaitTimeout(stream.done, WaitDefaultDuration)
-		hc.FinishStream(stream)
-	}
-}
-
-func (hc *Http2Conn) _processFrameHeader(f *FrameBase, parser *MessageParser,
-	item *HTTPItem) {
+func (hc *Http2Conn) processFrameHeader(f *FrameBase) error {
 	fh, err := ParseFrameHeader(f)
 	if err != nil {
-		slog.Error("ProcessFrameHeader:%v", err)
-		return
+		return fmt.Errorf("ParseFrameHeader:%w", err)
 	}
-
-	item.EndHeader.Store(fh.EndHeader)
-	item.EndStream.Store(fh.EndStream)
-
 	slog.Debug("Connection:%v, stream:%v, EndHeader:%v, EndStream:%v",
 		f.DirectConn.String(), f.StreamID, fh.EndHeader, fh.EndStream)
 
-	hdec := parser.HeaderDecoder
-	//hdec.SetMaxStringLength(int(hc.MaxHeaderStringLen))
-	fields, err := hdec.DecodeFull(fh.HeaderBlockFragment)
-	if err != nil {
-		slog.Error(err.Error())
-		return
+	parser := hc.parser(f.InputFlag)
+	parser.headerBlock = append(parser.headerBlock[:0], fh.HeaderBlockFragment...)
+	parser.headerStreamID = f.StreamID
+	parser.headerEndStream = fh.EndStream
+	parser.headerPending = true
+	if fh.EndHeader {
+		return hc.finishHeaderBlock(parser, f.InputFlag)
 	}
-	for _, field := range fields {
-		item.Headers.Store(field.Name, field.Value)
-		slog.Debug(field.String())
-	}
+	return nil
 }
 
-func (hc *Http2Conn) processFrameContinuation(f *FrameBase) {
-	// Set the state of the stream
-	stream := hc.Streams[f.StreamID%StreamArraySize]
-	atomic.StoreUint32(&stream.StreamID, f.StreamID)
-
-	//Is it input or output?
-	if f.InputFlag {
-		hc._processFrameContinuation(f, hc.Input, stream.Request)
-	} else {
-		hc._processFrameContinuation(f, hc.Output, stream.Response)
-	}
-}
-
-func (hc *Http2Conn) _processFrameContinuation(f *FrameBase,
-	parser *MessageParser, item *HTTPItem) {
+func (hc *Http2Conn) processFrameContinuation(f *FrameBase) error {
 	fc, err := ParseFrameContinuation(f)
 	if err != nil {
-		slog.Error("ParseFrameContinuation:%v", err)
-		return
+		return fmt.Errorf("ParseFrameContinuation:%w", err)
 	}
 
-	item.EndHeader.Store(fc.EndHeader)
+	parser := hc.parser(f.InputFlag)
+	if !parser.headerPending || parser.headerStreamID != f.StreamID {
+		return fmt.Errorf("unexpected CONTINUATION, streamID:%v", f.StreamID)
+	}
+	parser.headerBlock = append(parser.headerBlock, fc.HeaderBlockFragment...)
+	if fc.EndHeader {
+		return hc.finishHeaderBlock(parser, f.InputFlag)
+	}
+	return nil
+}
 
-	slog.Debug("Connection:%v, stream:%v, EndHeader:%v, EndStream:%v",
-		hc.DirectConn.String(), f.StreamID, fc.EndHeader, item.EndStream.Load())
-
-	hdec := parser.HeaderDecoder
-	fields, err := hdec.DecodeFull(fc.HeaderBlockFragment)
+// finishHeaderBlock 解码一个完整的 header block
+func (hc *Http2Conn) finishHeaderBlock(parser *MessageParser, inputFlag bool) error {
+	parser.headerPending = false
+	// 即使 stream 已经结束也必须解码，否则动态表会与编码方不一致
+	fields, err := parser.HeaderDecoder.DecodeFull(parser.headerBlock)
 	if err != nil {
-		slog.Error(err.Error())
-		return
+		return fmt.Errorf("decode header block, streamID:%v, error:%w", parser.headerStreamID, err)
 	}
+
+	stream := hc.openStream(parser.headerStreamID, inputFlag)
+	if stream == nil {
+		slog.Debug("finishHeaderBlock, stream:%v has been closed", parser.headerStreamID)
+		return nil
+	}
+	item := stream.item(inputFlag)
 	for _, field := range fields {
 		item.Headers.Store(field.Name, field.Value)
-		slog.Debug(field.String())
+		slog.Debug("%v", field.String())
 	}
+	if parser.headerEndStream {
+		hc.endStream(stream, inputFlag)
+	}
+	return nil
 }
 
-func (hc *Http2Conn) processFrameGoAway(f *FrameBase) {
-	// remove http2Conn
-	delete(hc.Processor.ConnRepository, hc.DirectConn)
-}
-
-func (hc *Http2Conn) processFrameRSTStream(f *FrameBase) {
-	// Set the state of the stream
-	stream := hc.Streams[f.StreamID%StreamArraySize]
-	stream.Reset()
-}
-
-func (hc *Http2Conn) processFrameSetting(f *FrameBase) {
-	// Set the state of the stream
-	stream := hc.Streams[f.StreamID%StreamArraySize]
-	atomic.StoreUint32(&stream.StreamID, f.StreamID)
-
-	//Is it input or output?
-	if f.InputFlag {
-		hc._processFrameSetting(f, hc.Input)
-	} else {
-		hc._processFrameSetting(f, hc.Output)
-	}
-}
-
-func (hc *Http2Conn) _processFrameSetting(f *FrameBase, parser *MessageParser) {
-	fs, err := ParseFrameSetting(f)
-	if err != nil {
-		slog.Error("ParseFrameSetting:%v", err)
-		return
-	}
-	if fs.Ack {
-		return
-	}
-
-	for _, item := range fs.settings {
-		if item.ID == http2SettingHeaderTableSize {
-			slog.Warn("adjust http2SettingHeaderTableSize:%v", item.Val)
-			parser.MaxDynamicTableSize = item.Val
-			parser.HeaderDecoder.SetMaxDynamicTableSize(item.Val)
+// endStream 在 stream 的一个方向结束时被调用
+func (hc *Http2Conn) endStream(stream *Stream, inputFlag bool) {
+	if inputFlag {
+		stream.requestDone()
+		if !hc.RecordResponse {
+			hc.FinishStream(stream)
 		}
+		return
+	}
+	// 请求和响应由不同的 goroutine 处理，等待请求处理完
+	WaitTimeout(stream.done, WaitDefaultDuration)
+	hc.FinishStream(stream)
+}
+
+func (hc *Http2Conn) FinishStream(stream *Stream) {
+	slog.Debug("FinishStream, streamId:%v", stream.StreamID)
+	hc.removeStream(stream.StreamID)
+	pMsg, pErr := stream.toMsg(hc.Processor.Finder)
+	if pErr == nil {
+		hc.Processor.OutputChan <- pMsg
+	} else {
+		slog.Warn("stream.toMsg, streamID:%v, error:%v", stream.StreamID, pErr)
 	}
 }
 
@@ -486,13 +433,12 @@ type Stream struct {
 	RecordResponse bool
 	Request        *HTTPItem
 	Response       *HTTPItem
-	done           chan struct{}
+	// 请求接收完毕后被关闭
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 type HTTPItem struct {
-	EndHeader atomic.Bool
-	EndStream atomic.Bool
-
 	Headers *sync.Map                 `json:"headers"`
 	DataBuf *util.GoroutineSafeBuffer `json:"-"`
 }
@@ -500,29 +446,34 @@ type HTTPItem struct {
 // NewHTTPItem creates and initializes a new HTTPItem with default values and thread-safe buffers.
 func NewHTTPItem() *HTTPItem {
 	var item HTTPItem
-	item.EndStream.Store(false)
-	item.EndHeader.Store(false)
 	item.Headers = &sync.Map{}
 	item.DataBuf = util.NewGoroutineSafeBuffer()
 	return &item
 }
 
-func (item *HTTPItem) Reset() {
-	item.EndStream.Store(false)
-	item.EndHeader.Store(false)
-	item.Headers.Clear()
-	item.DataBuf.Reset()
-}
-
-func NewStream(recordResponse bool) *Stream {
+func NewStream(streamID uint32, recordResponse bool) *Stream {
 	var s Stream
+	s.StreamID = streamID
 	s.RecordResponse = recordResponse
 	s.Request = NewHTTPItem()
 	if recordResponse {
 		s.Response = NewHTTPItem()
 	}
-	s.done = make(chan struct{}, 1)
+	s.done = make(chan struct{})
 	return &s
+}
+
+func (s *Stream) item(inputFlag bool) *HTTPItem {
+	if inputFlag {
+		return s.Request
+	}
+	return s.Response
+}
+
+func (s *Stream) requestDone() {
+	s.doneOnce.Do(func() {
+		close(s.done)
+	})
 }
 
 func (s *Stream) toMsg(finder PBFinder) (*protocol.Message, error) {
@@ -536,7 +487,6 @@ func (s *Stream) toMsg(finder PBFinder) (*protocol.Message, error) {
 	}
 
 	var msg protocol.Message
-	var err error
 	var dataType *MethodInputOutput
 	id := uuid.Must(uuid.NewUUID())
 	msg.Meta.Version = 2
@@ -549,6 +499,11 @@ func (s *Stream) toMsg(finder PBFinder) (*protocol.Message, error) {
 	msg.Request = &protocol.MsgItem{}
 	msg.Request.Headers = toNormalMap(s.Request.Headers)
 	codecType := getCodecType(msg.Request.Headers)
+	body, err := decodeGRPCBody(s.Request.DataBuf.Bytes())
+	if err != nil {
+		slog.Error("decodeGRPCBody, request, method:%v, error:%v", method, err)
+		return nil, err
+	}
 
 	if codecType == CodecProtobuf { // Note: Temporarily only handle the case where the encoding method is Protobuf
 		dataType, err = finder.Get(msg.Method)
@@ -556,19 +511,24 @@ func (s *Stream) toMsg(finder PBFinder) (*protocol.Message, error) {
 			slog.Error("finder.Get, method:%v, error:%v", method, err)
 			return nil, err
 		}
-		msg.Request.Body, err = changeToJsonStr(dataType.InType, s.Request.DataBuf.Bytes())
+		msg.Request.Body, err = changeToJsonStr(dataType.InType, body)
 		if err != nil {
 			slog.Error("changeToJsonStr, method:%v, error:%v", method, err)
 			return nil, err
 		}
 	} else {
-		msg.Request.Body = s.Request.DataBuf.String()
+		msg.Request.Body = string(body)
 	}
 	// 2. ###### response ######
 	if s.RecordResponse {
 		msg.Response = &protocol.MsgItem{}
 		msg.Response.Headers = toNormalMap(s.Response.Headers)
 		codecType = getCodecType(msg.Response.Headers)
+		body, err = decodeGRPCBody(s.Response.DataBuf.Bytes())
+		if err != nil {
+			slog.Error("decodeGRPCBody, response, method:%v, error:%v", method, err)
+			return nil, err
+		}
 
 		if codecType == CodecProtobuf { // Note: Temporarily only handle the case where the encoding method is Protobuf
 			dataType, err = finder.Get(msg.Method)
@@ -576,13 +536,13 @@ func (s *Stream) toMsg(finder PBFinder) (*protocol.Message, error) {
 				slog.Error("finder.Get, method:%v, error:%v", method, err)
 				return nil, err
 			}
-			msg.Response.Body, err = changeToJsonStr(dataType.OutType, s.Response.DataBuf.Bytes())
+			msg.Response.Body, err = changeToJsonStr(dataType.OutType, body)
 			if err != nil {
 				slog.Error("changeToJsonStr, method:%v, error:%v", method, err)
 				return nil, err
 			}
 		} else {
-			msg.Response.Body = s.Response.DataBuf.String()
+			msg.Response.Body = string(body)
 		}
 	}
 
@@ -622,15 +582,6 @@ func changeToJsonStr(pbMsg proto.Message, data []byte) (string, error) {
 		return "", err
 	}
 	return string(result), nil
-}
-
-func (s *Stream) Reset() {
-	atomic.StoreUint32(&s.StreamID, 0)
-	s.Request.Reset()
-	if s.Response != nil {
-		s.Response.Reset()
-	}
-	s.done = make(chan struct{}, 1)
 }
 
 // Frame Header
@@ -674,6 +625,9 @@ func ParseFrameBase(b []byte, dc DirectConn, inputFlag bool) (*FrameBase, error)
 	if err != nil {
 		return nil, err
 	}
+
+	// 最高位是保留位
+	fb.StreamID &= 0x7fffffff
 
 	if fb.Length+HeaderSize <= uint32(len(b)) {
 		fb.Payload = b[HeaderSize : HeaderSize+fb.Length]
@@ -747,7 +701,11 @@ func ParseFrameHeader(f *FrameBase) (*FrameHeader, error) {
 	}
 
 	// HeaderBlockFragment
-	fh.HeaderBlockFragment = f.Payload[start : len(f.Payload)-int(fh.PadLength)]
+	end := len(f.Payload) - int(fh.PadLength)
+	if start > end {
+		return nil, errInvalidPadding
+	}
+	fh.HeaderBlockFragment = f.Payload[start:end]
 	slog.Debug("Padded:%v, len(f.Payload):%v, PadLength:%v, len(HeaderBlockFragment):%v",
 		fh.Padded, len(f.Payload), fh.PadLength, len(fh.HeaderBlockFragment))
 	return &fh, nil
@@ -775,7 +733,11 @@ func ParseFrameData(f *FrameBase) (*FrameData, error) {
 			return nil, err
 		}
 	}
-	fh.Data = f.Payload[start : len(f.Payload)-int(fh.PadLength)]
+	end := len(f.Payload) - int(fh.PadLength)
+	if start > end {
+		return nil, errInvalidPadding
+	}
+	fh.Data = f.Payload[start:end]
 	return &fh, nil
 }
 
@@ -806,12 +768,51 @@ type FrameData struct {
 	Data      []byte
 }
 
-func (fd *FrameData) ParseGRPCMessage() (*GRPCMessage, error) {
-	var gm GRPCMessage
-	gm.PayloadFormat = payloadFormat(fd.Data[0])
-	gm.Length = binary.BigEndian.Uint32(fd.Data[1:])
-	gm.EncodedMessage = fd.Data[5:]
-	return &gm, nil
+// ParseGRPCMessage 从 data 中解析出第一条 gRPC 消息，并返回剩余的数据
+func ParseGRPCMessage(data []byte) (gm *GRPCMessage, rest []byte, err error) {
+	if len(data) < grpcHeaderSize {
+		return nil, nil, fmt.Errorf("incomplete gRPC message header, length:%v", len(data))
+	}
+	gm = &GRPCMessage{
+		PayloadFormat: payloadFormat(data[0]),
+		Length:        binary.BigEndian.Uint32(data[1:grpcHeaderSize]),
+	}
+	data = data[grpcHeaderSize:]
+	if uint64(len(data)) < uint64(gm.Length) {
+		return nil, nil, fmt.Errorf("incomplete gRPC message, expect:%v, actual:%v", gm.Length, len(data))
+	}
+	gm.EncodedMessage = data[:gm.Length]
+	return gm, data[gm.Length:], nil
+}
+
+// decodeGRPCBody 去掉 gRPC 消息头，并在必要时解压
+func decodeGRPCBody(data []byte) ([]byte, error) {
+	var body []byte
+	for len(data) > 0 {
+		gm, rest, err := ParseGRPCMessage(data)
+		if err != nil {
+			return nil, err
+		}
+		payload := gm.EncodedMessage
+		if gm.PayloadFormat == compressionMade {
+			// only support gzip
+			if payload, err = gunzip(payload); err != nil {
+				return nil, fmt.Errorf("gunzip:%w", err)
+			}
+		}
+		body = append(body, payload...)
+		data = rest
+	}
+	return body, nil
+}
+
+func gunzip(data []byte) ([]byte, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	return io.ReadAll(reader)
 }
 
 type GRPCMessage struct {

@@ -6,7 +6,7 @@
 
 ### 环境要求
 
-- Go 1.23+ 
+- Go 1.25+ 
 - libpcap 开发库
 - Git
 
@@ -182,7 +182,7 @@ func ProcessPacket(packet []byte) (*ParsedData, error) {
 ```markdown
 ## 环境信息
 - OS: [e.g. Ubuntu 20.04]
-- Go Version: [e.g. 1.23.0]
+- Go Version: [e.g. 1.25.0]
 - grpcreplay Version: [e.g. v0.2.10]
 
 ## 重现步骤

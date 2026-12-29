@@ -29,7 +29,7 @@ Excluded paths: `test/`, `example/`, `third_party/`, `builtin/`.
 ```
 main.go           # CLI entry, flag parsing, wires components
 config/           # AppSettings struct, custom flag types (MultiStringOption)
-biz/              # Core: Emitter (input→filter→output pipeline), Plugin registry (reflect-based), Filter chain, RateLimit
+biz/              # Core: Emitter (input→filter→output pipeline), Plugin construction, Filter chain, RateLimit
 biz/itf.go        # Plugin interfaces: PluginReader, PluginWriter, Limiter
 plugin/           # Concrete I/O plugins (raw socket, file dir, RocketMQ, gRPC forward, stdout, tcp_kill)
 protocol/         # Message/Protocol types + codecs (simple, json)
@@ -42,7 +42,9 @@ util/             # StringSet, goroutine-safe buffer, net helpers
 
 Data flow: Input plugins → `Emitter.CopyMulty()` → Filter chain → Rate limiter → Output plugins.
 
-Plugin registration uses `reflect.Value.Call` in `biz/plugins.go` — constructors are called via reflection with variable args.
+Plugins are constructed explicitly in `NewPlugins` (`biz/plugins.go`) according to `AppSettings`.
+
+Shutdown order (`Emitter.Close`): close inputs → wait until all messages are written → close outputs. An input must make `Read` return `io.EOF` after `Close`.
 
 ## Key Constraints
 
