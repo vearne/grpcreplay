@@ -18,4 +18,5 @@ grpcr
 *.tar.gz
 aa.log
 .openidea/
+graphify-out/
 
